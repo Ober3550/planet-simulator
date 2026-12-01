@@ -56,9 +56,28 @@ this file records the choices made while building, and the reasons for them.
 
 ## Topologies
 
-- Two kinds of world: **flat** (Minecraft-style, with wrapping) and
-  **icosphere**. Every kernel is written against a topology prelude, so the
-  same physics runs on both.
+- Two kinds of world: **flat torus** (Minecraft-style, wrapping) and
+  **icosphere**. Kernels are written against the `topo_*` interface and
+  compiled once per topology (`plates.zig` `shader(kind, file)`), so the same
+  physics runs on both.
+- **Torus = chunks.** The torus is a T×T grid of square chunks with halos,
+  not one big texture: the same storage, `field_index`, dispatch (z = tile)
+  and halo handling as the icosphere's 10 tiles, and chunks are the unit a
+  larger world would page. Halo texels need no seam tables: `topo_forward`
+  with st outside [0, 1]² lands in the neighbouring chunk, wrapping at the
+  world edge.
+- **Torus scale.** World units are the torus width. Voronoi weights, warp and
+  noise frequency are scaled by √(4π) (torus area 1 vs sphere area 4π) so the
+  same settings give similar plates. Noise is periodic: each fBm octave wraps
+  its lattice at a whole number of cells, doubling per octave.
+- **Plate speeds are physical.** Speeds are drawn in km/Myr (0.15–1° of arc
+  per Myr at Earth's radius, times the speed scale) and converted with the
+  world's size, so `radius_km`/`width_km` change how fast plates cross the
+  world, and the speed layer shows true cm/yr on both.
+- **Window IDs.** The main and overview windows are `"…###main_view"` and
+  `"…###overview"`: the title changes with the world (Globe/Map, Net/Whole
+  world) but the ID — and so the docked layout in imgui.ini, which stores them
+  as `[Window][main_view]` — stays put.
 
 ### Icosphere layout (`src/topology/icosphere.zig`, `src/shaders/icosphere.wgsl`)
 
@@ -171,5 +190,8 @@ this file records the choices made while building, and the reasons for them.
   README's Building section for flags. `--rotation-test` runs the topology
   test, which has been verified visually: stripes move west→east, then
   north→south, with no seams.
-- `zig build test` also covers plate generation (determinism, ranges),
-  keyframe timing and boundary classification.
+- `zig build test` also covers plate generation (determinism, ranges, sphere
+  and torus), keyframe timing, boundary classification and the torus maths
+  (round trips, wrapping across chunk and world edges, shortest deltas).
+- The torus (`--torus`, or World tab) is verified visually: plates, continents
+  and boundaries wrap seamlessly, and runs are byte-identical per seed.

@@ -8,13 +8,9 @@
 @group(0) @binding(5) var<storage, read> boundary: array<u32>;
 @group(0) @binding(6) var<storage, read_write> display: array<u32>;
 
-const earth_radius_km = 6371.0;
-const arrow_cells = 12.0;       // velocity arrows per tile side
-const tile_arc = 1.1071487;     // icosahedron edge, radians of arc
-
-// Plate speed in cm/yr on an Earth-sized planet (1 km/Myr = 1 mm/yr).
+// Plate speed in cm/yr (1 km/Myr = 1 mm/yr).
 fn speed_cm_per_yr(v: vec3f) -> f32 {
-    return length(v) * earth_radius_km / 10.0;
+    return length(v) * params.km_per_unit / 10.0;
 }
 
 // Piecewise-linear ramp through four colours, t in [0, 1].
@@ -39,8 +35,8 @@ fn segment_distance(p: vec2f, a: vec2f, b: vec2f) -> f32 {
 // are laid out on a grid in tile space but drawn in the local tangent plane, so
 // they look the same on every tile.
 fn arrow_mask(tile: u32, st: vec2f, q: vec3f) -> f32 {
-    let centre_st = (floor(st * arrow_cells) + 0.5) / arrow_cells;
-    let centre = ico_forward(tile, centre_st);
+    let centre_st = (floor(st * topo_arrow_cells) + 0.5) / topo_arrow_cells;
+    let centre = topo_forward(tile, centre_st);
     let k = cur_plate[nearest_index(TileCoord(tile, centre_st))];
     if (k == no_plate) {
         return 0.0;
@@ -51,18 +47,19 @@ fn arrow_mask(tile: u32, st: vec2f, q: vec3f) -> f32 {
         return 0.0;
     }
     let u = v / speed;
-    let w = cross(centre, u);
-    let local = vec2f(dot(q - centre, u), dot(q - centre, w));
+    let w = cross(topo_normal(centre), u);
+    let d = topo_delta(centre, q);
+    let local = vec2f(dot(d, u), dot(d, w));
 
-    let cell = tile_arc / arrow_cells;
+    let cell = topo_tile_extent() / topo_arrow_cells;
     let half_len = 0.4 * cell * clamp(speed_cm_per_yr(v) / 8.0, 0.3, 1.0);
     let tip = vec2f(half_len, 0.0);
     let head = 0.45 * half_len;
-    var d = segment_distance(local, vec2f(-half_len, 0.0), tip);
-    d = min(d, segment_distance(local, tip, tip + vec2f(-head, 0.6 * head)));
-    d = min(d, segment_distance(local, tip, tip + vec2f(-head, -0.6 * head)));
+    var dist = segment_distance(local, vec2f(-half_len, 0.0), tip);
+    dist = min(dist, segment_distance(local, tip, tip + vec2f(-head, 0.6 * head)));
+    dist = min(dist, segment_distance(local, tip, tip + vec2f(-head, -0.6 * head)));
     let width = 0.035 * cell;
-    return 1.0 - smoothstep(0.5 * width, width, d);
+    return 1.0 - smoothstep(0.5 * width, width, dist);
 }
 
 fn layer_colour(k: u32, crust: vec2f, p: vec3f) -> vec3f {
@@ -117,12 +114,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     // Owning interior texel and the sphere point of this (possibly halo) texel.
     var tile = id.z;
     var st = texel_st(xy);
-    let q = normalize(ico_planar(id.z, st));
+    let q = topo_forward(id.z, st);
     var src = 0u;
     if (all(xy >= vec2i(0)) && all(xy < vec2i(n))) {
         src = field_index(tile, xy);
     } else {
-        let tc = ico_inverse(q);
+        let tc = topo_inverse(q);
         tile = tc.tile;
         st = tc.st;
         src = nearest_index(tc);

@@ -102,6 +102,13 @@ pub const Gpu = struct {
         }));
     }
 
+    /// A uniform buffer holding `value`.
+    pub fn uniformBuffer(self: *Gpu, label: []const u8, value: anytype) c.WGPUBuffer {
+        const b = self.buffer(label, c.WGPUBufferUsage_Uniform | c.WGPUBufferUsage_CopyDst, @sizeOf(@TypeOf(value)));
+        c.wgpuQueueWriteBuffer(self.queue, b, 0, &value, @sizeOf(@TypeOf(value)));
+        return b;
+    }
+
     pub fn texture2d(self: *Gpu, label: []const u8, width: u32, height: u32, format: c.WGPUTextureFormat, usage: c.WGPUTextureUsage) c.WGPUTexture {
         return c.wgpuDeviceCreateTexture(self.device, &std.mem.zeroInit(c.WGPUTextureDescriptor, .{
             .label = sv(label),
@@ -202,13 +209,13 @@ pub const Gpu = struct {
 /// Workgroup size (x and y) used by every per-texel compute kernel.
 pub const tile_workgroup = 8;
 
-/// Dispatches `pipeline` over an `extent`×`extent` grid on each of the 10
-/// icosphere tiles (global_invocation_id.z is the tile).
-pub fn dispatchTiles(pass: c.WGPUComputePassEncoder, pipeline: c.WGPUComputePipeline, group: c.WGPUBindGroup, extent: u32) void {
+/// Dispatches `pipeline` over an `extent`×`extent` grid on each of `tiles`
+/// tiles (global_invocation_id.z is the tile).
+pub fn dispatchTiles(pass: c.WGPUComputePassEncoder, pipeline: c.WGPUComputePipeline, group: c.WGPUBindGroup, extent: u32, tiles: u32) void {
     c.wgpuComputePassEncoderSetPipeline(pass, pipeline);
     c.wgpuComputePassEncoderSetBindGroup(pass, 0, group, 0, null);
     const groups = (extent + tile_workgroup - 1) / tile_workgroup;
-    c.wgpuComputePassEncoderDispatchWorkgroups(pass, groups, groups, 10);
+    c.wgpuComputePassEncoderDispatchWorkgroups(pass, groups, groups, tiles);
 }
 
 pub fn sv(s: []const u8) c.WGPUStringView {

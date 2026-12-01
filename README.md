@@ -148,9 +148,15 @@ Every topology exposes the same per-texel interface, so kernels never special-ca
 | `seam remap` | For texels at a tile edge: the destination tile, the texel coordinate, and the frame rotation across the seam |
 | `area / metric` | Texel area and scale factors, used to correct the distortion that remains |
 
-### Flat (Minecraft-style)
-- A single rectangular grid with clamped or wrapping (torus) edges.
-- Identity frame and uniform area. This is the reference case for checking kernels are correct.
+### Flat torus (Minecraft-style) — implemented
+- A square world that wraps on both axes, stored as a **T×T grid of square chunks** of n×n texels (default 4×4 chunks of 256²). Chunks play the role of the icosphere's tiles: same halo, same storage and indexing, and the natural unit for paging a very large world later.
+- Identity frame and uniform area, so it is the reference case for checking kernels.
+- Noise is made periodic (the gradient lattice wraps), so plates, continents and boundaries continue seamlessly across the world's edge.
+- Shape parameters are scaled by √(4π) so a torus of area 1 looks like the unit sphere for the same settings; `Width (km)` sets the physical size (plate speeds are in km/Myr on both worlds).
+- `src/topology/flat.zig` (CPU, tested) and `src/shaders/flat_topology.wgsl` (GPU). Clamped (non-wrapping) edges are not implemented.
+
+### Topology interface (`topo_*`)
+Plate kernels only call `topo_forward`, `topo_inverse`, `topo_frame`, `topo_step`, `topo_delta`, `topo_normal`, rigid motion (`topo_rigid_velocity`, `topo_rigid_departure`), `topo_similarity` (Voronoi distance) and `topo_fbm`/`topo_warp`. `sphere_topology.wgsl` implements them over the icosphere (rotation about Euler poles), `flat_topology.wgsl` over the torus (straight-line drift). Each kernel is compiled once per topology.
 
 ### Icosphere
 - The icosahedron's 20 faces are paired into **10 rhombic tiles**, each mapped to a square texture, in the style of Snyder and ISEA icosahedral grids.
@@ -318,6 +324,7 @@ zig build run -- --seed 42 --plates 20 --iterations 1000
 zig build run -- --myr-per-iteration 1 --paused       # 1 Myr per iteration, start paused
 zig build run -- --frames 300                         # smoke test: quit after 300 frames, log the run
 zig build run -- --capture out --capture-every 25     # save globe/net BMPs every 25 Myr
+zig build run -- --torus --chunks 4 --tile-size 256   # flat wrapping world of 4x4 chunks of 256^2 texels
 zig build run -- --rotation-test                      # icosphere topology check (rotating stripes)
 zig build test                                        # pure-Zig unit tests (topology maths, plate generation)
 ```
@@ -331,8 +338,16 @@ Dependencies are pinned in `build.zig.zon` and fetched by `zig build`:
 | Dear ImGui | docking @ `d88f238` (1.93.1 WIP) | compiled from source, with GLFW and WebGPU backends |
 | cimgui | `8c41f4d` (docking, generated against the same ImGui commit) | compiled from source |
 
+### Controls
+Run controls (iterations, Run/Step/Restart, progress) sit above three tabs:
+- **World:** seed, topology (sphere or flat torus), tile/chunk size, chunks per side, and planet radius or world width. Changing topology or resolution rebuilds the world.
+- **Tectonics:** plate count, warp, continent level, speed scale, Myr per iteration, and the plate layers and overlays.
+- **View:** globe shape and tile edges, or (torus) chunk edges and map reset; Reset layout.
+
+On the torus, the main view is a map that wraps seamlessly: drag to pan, scroll to zoom. The bottom view shows the whole world with its chunk grid.
+
 ### Runs: seed and iteration count
-A plate run is fully determined by its **seed**, its generation settings (plate count, warp, continent level, speed scale, Myr per iteration) and the **number of iterations** run. The same inputs always produce the same world, independent of how many iterations are run per frame. The app stops when it reaches the iteration count; raising the count continues the same run.
+A plate run is fully determined by its **world** (topology, resolution, size), its **seed**, its generation settings (plate count, warp, continent level, speed scale, Myr per iteration) and the **number of iterations** run. The same inputs always produce the same world, independent of how many iterations are run per frame. The app stops when it reaches the iteration count; raising the count continues the same run.
 
 ---
 

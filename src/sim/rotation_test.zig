@@ -171,6 +171,6 @@ pub const RotationTest = struct {
     }
 
     fn dispatch(_: *RotationTest, pass: c.WGPUComputePassEncoder, pipeline: c.WGPUComputePipeline, group: c.WGPUBindGroup, extent: u32) void {
-        gpu_mod.dispatchTiles(pass, pipeline, group, extent);
+        gpu_mod.dispatchTiles(pass, pipeline, group, extent, icosphere.tile_count);
     }
 };

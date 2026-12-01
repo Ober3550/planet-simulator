@@ -9,6 +9,8 @@ const views_mod = @import("view/views.zig");
 const Views = views_mod.Views;
 const Camera = views_mod.Camera;
 const Shape = views_mod.Shape;
+const MapCamera = views_mod.MapCamera;
+const Grid = plates_mod.Grid;
 const capture = @import("view/capture.zig");
 
 const log = std.log.scoped(.app);
@@ -20,14 +22,19 @@ const Ui = struct {
     show_edges: bool = false,
     camera: Camera = .{},
     orbiting: bool = false,
+    map: MapCamera = .{},
+    panning: bool = false,
     reset_layout: bool = false,
     // Rotation test only.
     reset_requested: bool = true,
     stripe_count: c_int = 6,
 };
 
-/// Plate simulation controls. Editing `config` starts a new run.
+/// Plate simulation controls. Editing `config` starts a new run; editing
+/// `grid` rebuilds the world (new buffers and pipelines), then starts a new run.
 const PlateUi = struct {
+    grid: Grid,
+    rebuild: bool = false,
     config: plates_mod.Config,
     target_iterations: c_int,
     iterations_per_frame: c_int = 4,
@@ -36,9 +43,19 @@ const PlateUi = struct {
     step_once: bool = false,
 };
 
+// The text after "###" is the window's ID (and its key in imgui.ini), so the
+// visible titles can change with the world without losing the docked layout.
 const controls_title = "Simulation";
-const globe_title = "Globe";
-const net_title = "Net (20 faces unfolded)";
+const Titles = struct { main: [*:0]const u8, overview: [*:0]const u8 };
+fn titles(kind: plates_mod.Kind) Titles {
+    return switch (kind) {
+        .sphere => .{ .main = "Globe###main_view", .overview = "Net (20 faces unfolded)###overview" },
+        .torus => .{ .main = "Map (wraps)###main_view", .overview = "Whole world (chunk grid)###overview" },
+    };
+}
+
+/// Texel bytes across all plate fields (see Plates.fieldBytes).
+const plate_bytes_per_texel = 32;
 
 const usage =
     \\options:
@@ -47,7 +64,9 @@ const usage =
     \\  --iterations N           iterations to run, then stop (default 400)
     \\  --myr-per-iteration X    simulated Myr per iteration (default 0.5)
     \\  --paused                 start paused
-    \\  --tile-size N            texels per tile side (default 512)
+    \\  --torus                  flat torus world instead of the sphere
+    \\  --chunks N               torus chunks per side (default 4)
+    \\  --tile-size N            texels per tile/chunk side (default 512 sphere, 256 torus)
     \\  --frames N               quit after N frames (smoke tests)
     \\  --capture DIR            save globe/net BMPs to DIR
     \\  --capture-every X        capture interval in simulated time (default 2.5)
@@ -55,7 +74,9 @@ const usage =
 ;
 
 const Options = struct {
-    tile_size: u32 = 512,
+    tile_size: ?u32 = null,
+    torus: bool = false,
+    chunks: u32 = 4,
     frame_limit: ?u64 = null,
     paused: bool = false,
     rotation_test: bool = false,
@@ -75,6 +96,11 @@ fn parseArgs(args: []const [:0]const u8) !Options {
         const has_value = i + 1 < args.len;
         if (std.mem.eql(u8, a, "--paused")) {
             o.paused = true;
+        } else if (std.mem.eql(u8, a, "--torus")) {
+            o.torus = true;
+        } else if (std.mem.eql(u8, a, "--chunks") and has_value) {
+            i += 1;
+            o.chunks = std.math.clamp(try std.fmt.parseInt(u32, args[i], 10), 1, 16);
         } else if (std.mem.eql(u8, a, "--rotation-test")) {
             o.rotation_test = true;
         } else if (std.mem.eql(u8, a, "--seed") and has_value) {
@@ -106,7 +132,18 @@ fn parseArgs(args: []const [:0]const u8) !Options {
             return error.InvalidArguments;
         }
     }
+    if (o.rotation_test and o.torus) {
+        log.err("--rotation-test runs on the sphere only", .{});
+        return error.InvalidArguments;
+    }
     return o;
+}
+
+fn optionsGrid(o: Options) Grid {
+    return if (o.torus)
+        .{ .kind = .torus, .n = o.tile_size orelse 256, .tiles_per_side = o.chunks }
+    else
+        .{ .kind = .sphere, .n = o.tile_size orelse 512 };
 }
 
 /// The simulation driving the views.
@@ -117,6 +154,13 @@ const Sim = union(enum) {
     fn topology(self: *const Sim) c.WGPUBuffer {
         return switch (self.*) {
             inline else => |*s| s.topology,
+        };
+    }
+
+    fn grid(self: *const Sim) Grid {
+        return switch (self.*) {
+            .plates => |*p| p.grid,
+            .rotation => |*r| .{ .kind = .sphere, .n = r.n },
         };
     }
 
@@ -161,16 +205,17 @@ pub fn main(init: std.process.Init) !void {
     if (!c.ui_backend_init(window, gpu.device, gpu.surface_format)) return error.UiInitFailed;
     defer c.ui_backend_shutdown();
 
+    const start_grid = optionsGrid(options);
     var sim: Sim = if (options.rotation_test)
-        .{ .rotation = RotationTest.init(&gpu, options.tile_size) }
+        .{ .rotation = RotationTest.init(&gpu, start_grid.n) }
     else
-        .{ .plates = Plates.init(&gpu, options.tile_size, options.plates) };
+        .{ .plates = Plates.init(&gpu, start_grid, options.plates) };
     defer sim.deinit();
-    var views = Views.init(&gpu, sim.topology(), sim.display());
+    var views = Views.init(&gpu, sim.grid(), sim.topology(), sim.display());
     defer views.deinit();
 
     var ui: Ui = .{ .running = !options.paused, .show_edges = options.rotation_test };
-    var plate_ui: PlateUi = .{ .config = options.plates, .target_iterations = @intCast(options.iterations) };
+    var plate_ui: PlateUi = .{ .grid = start_grid, .config = options.plates, .target_iterations = @intCast(options.iterations) };
     var last_time = c.glfwGetTime();
     var frame_ms: f64 = 0;
     var frames: u64 = 0;
@@ -201,16 +246,29 @@ pub fn main(init: std.process.Init) !void {
         frame_ms = std.math.lerp(frame_ms, (now - last_time) * 1000.0, 0.1);
         last_time = now;
 
+        // ── World rebuild (before the UI, which draws the views' textures) ──
+        if (sim == .plates and plate_ui.rebuild) {
+            plate_ui.rebuild = false;
+            plate_ui.regenerate = false;
+            views.deinit();
+            sim.deinit();
+            sim = .{ .plates = Plates.init(&gpu, plate_ui.grid, plate_ui.config) };
+            views = Views.init(&gpu, sim.grid(), sim.topology(), sim.display());
+            ui.map = .{};
+            log.info("rebuilt world: {s}, {d} tiles of {d}^2 texels", .{ @tagName(plate_ui.grid.kind), plate_ui.grid.tileCount(), plate_ui.grid.n });
+        }
+
         // ── UI ──────────────────────────────────────────────────────────────
+        const t = titles(sim.grid().kind);
         c.ui_backend_new_frame();
-        c.ui_backend_dockspace(controls_title, globe_title, net_title, views.net.aspect(), ui.reset_layout);
+        c.ui_backend_dockspace(controls_title, t.main, t.overview, views.overview().aspect(), ui.reset_layout);
         ui.reset_layout = false;
         switch (sim) {
             .plates => |*p| drawPlateControls(&gpu, p, &ui, &plate_ui, frame_ms),
             .rotation => |*r| drawRotationControls(&gpu, r, &ui, frame_ms),
         }
-        drawGlobe(&views, &ui);
-        drawNet(&views);
+        drawMainView(&views, &ui, t.main);
+        drawOverview(&views, t.overview);
 
         // ── Simulation (plates submit their own iterations) ─────────────────
         if (sim == .plates) {
@@ -244,8 +302,12 @@ pub fn main(init: std.process.Init) !void {
                 }
             },
         }
-        const edge_width: f32 = if (ui.show_edges) 2.5 else 0;
-        views.render(&gpu, encoder, ui.camera, @enumFromInt(ui.shape), edge_width);
+        views.render(&gpu, encoder, .{
+            .camera = ui.camera,
+            .map = ui.map,
+            .shape = @enumFromInt(ui.shape),
+            .edge_width = if (ui.show_edges) 2.5 else 0,
+        });
 
         const attachment = std.mem.zeroInit(c.WGPURenderPassColorAttachment, .{
             .view = surface_view,
@@ -282,9 +344,10 @@ pub fn main(init: std.process.Init) !void {
 
 fn saveCaptures(gpu: *Gpu, gpa: std.mem.Allocator, views: *Views, dir: []const u8, index: u32) !void {
     var path_buf: [1024]u8 = undefined;
+    const sphere = views.* == .sphere;
     const targets = [_]struct { name: []const u8, target: views_mod.RenderTarget }{
-        .{ .name = "globe", .target = views.globe },
-        .{ .name = "net", .target = views.net },
+        .{ .name = if (sphere) "globe" else "map", .target = views.main() },
+        .{ .name = if (sphere) "net" else "world", .target = views.overview() },
     };
     for (targets) |t| {
         const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/{s}_{d:0>3}.bmp", .{ dir, t.name, index }, 0);
@@ -293,21 +356,36 @@ fn saveCaptures(gpu: *Gpu, gpa: std.mem.Allocator, views: *Views, dir: []const u
     }
 }
 
-fn drawStats(gpu: *Gpu, n: u32, halo: u32, bytes: u64, frame_ms: f64) void {
+fn drawStats(gpu: *Gpu, g: Grid, halo: u32, bytes: u64, frame_ms: f64) void {
     c.igText("GPU: %s", &gpu.adapter_name);
     c.igText("Frame: %.2f ms", frame_ms);
-    c.igText("Tiles: 10 x %u^2 texels (+%u halo)", n, halo);
+    switch (g.kind) {
+        .sphere => c.igText("Tiles: 10 x %u^2 texels (+%u halo)", g.n, halo),
+        .torus => c.igText("Chunks: %u x %u of %u^2 texels (+%u halo)", g.tiles_per_side, g.tiles_per_side, g.n, halo),
+    }
     c.igText("Field memory: %.1f MB", @as(f64, @floatFromInt(bytes)) / (1024 * 1024));
     c.igSeparator();
 }
 
-fn drawViewControls(ui: *Ui) void {
-    c.igSeparatorText("Globe");
-    _ = c.igRadioButton_IntPtr("Sphere", &ui.shape, @intFromEnum(Shape.sphere));
-    c.igSameLine(0, -1);
-    _ = c.igRadioButton_IntPtr("Flat faces", &ui.shape, @intFromEnum(Shape.flat_faces));
-    _ = c.igCheckbox("Show tile edges", &ui.show_edges);
-    c.igTextDisabled("Drag the globe to orbit, scroll to zoom.");
+fn drawViewControls(ui: *Ui, kind: plates_mod.Kind) void {
+    switch (kind) {
+        .sphere => {
+            c.igSeparatorText("Globe");
+            _ = c.igRadioButton_IntPtr("Sphere", &ui.shape, @intFromEnum(Shape.sphere));
+            c.igSameLine(0, -1);
+            _ = c.igRadioButton_IntPtr("Flat faces", &ui.shape, @intFromEnum(Shape.flat_faces));
+            _ = c.igCheckbox("Show tile edges", &ui.show_edges);
+            c.igTextDisabled("Drag the globe to orbit, scroll to zoom.");
+        },
+        .torus => {
+            c.igSeparatorText("Map");
+            _ = c.igCheckbox("Show chunk edges", &ui.show_edges);
+            if (c.igButton("Reset map", .{ .x = 0, .y = 0 })) ui.map = .{};
+            c.igSameLine(0, -1);
+            c.igText("zoom %.2fx", 1 / ui.map.span);
+            c.igTextDisabled("Drag the map to pan, scroll to zoom. It wraps both ways.");
+        },
+    }
     c.igSeparator();
     if (c.igButton("Reset layout", .{ .x = 0, .y = 0 })) ui.reset_layout = true;
 }
@@ -315,22 +393,109 @@ fn drawViewControls(ui: *Ui) void {
 fn drawPlateControls(gpu: *Gpu, sim: *Plates, ui: *Ui, pu: *PlateUi, frame_ms: f64) void {
     defer c.igEnd();
     if (!c.igBegin(controls_title, null, 0)) return;
-    drawStats(gpu, sim.n, plates_mod.halo, sim.fieldBytes(), frame_ms);
+    drawStats(gpu, sim.grid, plates_mod.halo, sim.fieldBytes(), frame_ms);
     c.igPushItemWidth(@max(120, c.igGetContentRegionAvail().x * 0.5));
     defer c.igPopItemWidth();
 
-    // World generation: any change starts a new run from iteration 0.
-    c.igSeparatorText("World");
+    // Running sits above the tabs: it is needed whichever tab is open.
+    if (c.igInputInt("Iterations", &pu.target_iterations, 50, 500, 0)) pu.target_iterations = @max(0, pu.target_iterations);
+    _ = c.igSliderInt("Iterations / frame", &pu.iterations_per_frame, 1, 64, "%d", 0);
+    if (c.igButton(if (ui.running) "Pause" else "Run", .{ .x = 80, .y = 0 })) ui.running = !ui.running;
+    c.igSameLine(0, -1);
+    if (c.igButton("Step", .{ .x = 80, .y = 0 })) pu.step_once = true;
+    c.igSameLine(0, -1);
+    if (c.igButton("Restart", .{ .x = 80, .y = 0 })) pu.regenerate = true;
+    const target: f64 = @floatFromInt(@max(1, pu.target_iterations));
+    const done = sim.iteration >= @as(u64, @intCast(pu.target_iterations));
+    c.igText("Iteration %llu / %d   %.1f Myr%s", @as(c_ulonglong, sim.iteration), pu.target_iterations, sim.simTimeMyr(), @as([*:0]const u8, if (done) "   (done)" else ""));
+    c.igProgressBar(@floatCast(@min(1, @as(f64, @floatFromInt(sim.iteration)) / target)), .{ .x = -1, .y = 0 }, null);
+    c.igSpacing();
+
+    if (!c.igBeginTabBar("settings", 0)) return;
+    defer c.igEndTabBar();
+    if (c.igBeginTabItem("World", null, 0)) {
+        drawWorldTab(sim, pu);
+        c.igEndTabItem();
+    }
+    if (c.igBeginTabItem("Tectonics", null, 0)) {
+        drawTectonicsTab(sim, pu);
+        c.igEndTabItem();
+    }
+    if (c.igBeginTabItem("View", null, 0)) {
+        drawViewControls(ui, sim.grid.kind);
+        c.igEndTabItem();
+    }
+}
+
+/// Seed, shape, resolution and size: everything that is not tectonics.
+fn drawWorldTab(sim: *Plates, pu: *PlateUi) void {
     const cfg = &pu.config;
     var changed = false;
+
+    c.igSeparatorText("Seed");
     const seed_step: u32 = 1;
     changed = c.igInputScalar("Seed", c.ImGuiDataType_U32, &cfg.seed, &seed_step, null, "%u", 0) or changed;
     c.igSameLine(0, -1);
     if (c.igButton("Random", .{ .x = 0, .y = 0 })) {
-        const t: u64 = @bitCast(c.glfwGetTime());
-        cfg.seed = @truncate(std.hash.Wyhash.hash(cfg.seed, std.mem.asBytes(&t)));
+        const now: u64 = @bitCast(c.glfwGetTime());
+        cfg.seed = @truncate(std.hash.Wyhash.hash(cfg.seed, std.mem.asBytes(&now)));
         changed = true;
     }
+    c.igTextDisabled("Seed + settings + iteration count = the same world, every time.");
+
+    // Topology and resolution reallocate the fields, so they rebuild the world.
+    c.igSeparatorText("Topology");
+    var kind: c_int = @intFromEnum(pu.grid.kind);
+    if (c.igRadioButton_IntPtr("Sphere (icosphere)", &kind, @intFromEnum(plates_mod.Kind.sphere))) {
+        pu.grid = .{ .kind = .sphere, .n = 512 };
+        pu.rebuild = true;
+    }
+    c.igSameLine(0, -1);
+    if (c.igRadioButton_IntPtr("Flat torus (chunks)", &kind, @intFromEnum(plates_mod.Kind.torus))) {
+        pu.grid = .{ .kind = .torus, .n = 256, .tiles_per_side = 4 };
+        pu.rebuild = true;
+    }
+
+    const size_label: [*:0]const u8 = if (pu.grid.kind == .sphere) "Tile size" else "Chunk size";
+    const sizes = [_]u32{ 128, 256, 512, 1024 };
+    var size_index: c_int = 0;
+    for (sizes, 0..) |v, i| if (v == pu.grid.n) {
+        size_index = @intCast(i);
+    };
+    if (c.igCombo_Str(size_label, &size_index, "128\x00256\x00512\x001024\x00\x00", -1)) {
+        pu.grid.n = sizes[@intCast(size_index)];
+        pu.rebuild = true;
+    }
+    switch (pu.grid.kind) {
+        .sphere => {
+            c.igTextDisabled("10 rhombic tiles of %u^2 texels (~%.0f km per texel).", pu.grid.n, pu.grid.texelUnits() * cfg.radius_km);
+            changed = c.igSliderFloat("Radius (km)", &cfg.radius_km, 1000, 20000, "%.0f", 0) or changed;
+        },
+        .torus => {
+            var chunks: c_int = @intCast(pu.grid.tiles_per_side);
+            if (c.igSliderInt("Chunks per side", &chunks, 1, 8, "%d", 0)) pu.grid.tiles_per_side = @intCast(chunks);
+            // Apply on release so dragging doesn't rebuild every frame.
+            if (c.igIsItemDeactivatedAfterEdit()) pu.rebuild = true;
+            const side = pu.grid.n * pu.grid.tiles_per_side;
+            c.igTextDisabled("%u x %u texels, wrapping (~%.1f km per texel).", side, side, pu.grid.texelUnits() * cfg.width_km);
+            changed = c.igSliderFloat("Width (km)", &cfg.width_km, 1000, 40000, "%.0f", 0) or changed;
+        },
+    }
+    const mb = @as(f64, @floatFromInt(pu.grid.totalTexels(plates_mod.halo) * plate_bytes_per_texel)) / (1024 * 1024);
+    if (pu.grid.tiles_per_side != sim.grid.tiles_per_side and pu.grid.kind == .torus and !pu.rebuild) {
+        c.igTextDisabled("Release to apply (%.0f MB).", mb);
+    } else {
+        c.igTextDisabled("Field memory: %.0f MB.", mb);
+    }
+    if (changed) pu.regenerate = true;
+}
+
+fn drawTectonicsTab(sim: *Plates, pu: *PlateUi) void {
+    const cfg = &pu.config;
+    var changed = false;
+
+    // Generation: any change starts a new run from iteration 0.
+    c.igSeparatorText("Plates");
     var plate_count: c_int = @intCast(cfg.plate_count);
     if (c.igSliderInt("Plates", &plate_count, 2, plates_mod.max_plates, "%d", 0)) {
         cfg.plate_count = @intCast(plate_count);
@@ -339,25 +504,12 @@ fn drawPlateControls(gpu: *Gpu, sim: *Plates, ui: *Ui, pu: *PlateUi, frame_ms: f
     changed = c.igSliderFloat("Warp", &cfg.warp, 0, 0.8, "%.2f", 0) or changed;
     changed = c.igSliderFloat("Warp frequency", &cfg.warp_frequency, 0.5, 4, "%.2f", 0) or changed;
     changed = c.igSliderFloat("Continent level", &cfg.continent_level, -0.3, 0.3, "%.2f", 0) or changed;
+
+    c.igSeparatorText("Motion");
     changed = c.igSliderFloat("Speed scale", &cfg.speed_scale, 0.1, 3, "%.2f", 0) or changed;
     changed = c.igSliderFloat("Myr / iteration", &cfg.myr_per_iteration, 0.1, 5, "%.2f", 0) or changed;
-    if (changed) pu.regenerate = true;
-
-    // Running: the iteration count is the run's length.
-    c.igSeparatorText("Run");
-    if (c.igInputInt("Iterations", &pu.target_iterations, 50, 500, 0)) pu.target_iterations = @max(0, pu.target_iterations);
-    _ = c.igSliderInt("Iterations / frame", &pu.iterations_per_frame, 1, 64, "%d", 0);
-    if (c.igButton(if (ui.running) "Pause" else "Run", .{ .x = 80, .y = 0 })) ui.running = !ui.running;
-    c.igSameLine(0, -1);
-    if (c.igButton("Step", .{ .x = 80, .y = 0 })) pu.step_once = true;
-    c.igSameLine(0, -1);
-    if (c.igButton("Restart", .{ .x = 80, .y = 0 })) pu.regenerate = true;
-
-    const target: f64 = @floatFromInt(@max(1, pu.target_iterations));
-    const done = sim.iteration >= @as(u64, @intCast(pu.target_iterations));
-    c.igText("Iteration %llu / %d   %.1f Myr%s", @as(c_ulonglong, sim.iteration), pu.target_iterations, sim.simTimeMyr(), @as([*:0]const u8, if (done) "   (done)" else ""));
-    c.igProgressBar(@floatCast(@min(1, @as(f64, @floatFromInt(sim.iteration)) / target)), .{ .x = -1, .y = 0 }, null);
     c.igTextDisabled("Keyframes: %llu (every %.2f Myr)", @as(c_ulonglong, sim.keyframes), sim.anchor_interval);
+    if (changed) pu.regenerate = true;
 
     // Display: never changes the simulation.
     c.igSeparatorText("Layer");
@@ -374,7 +526,7 @@ fn drawPlateControls(gpu: *Gpu, sim: *Plates, ui: *Ui, pu: *PlateUi, frame_ms: f
         .plates => c.igTextDisabled("Light: continental crust. Dark: oceanic."),
         .crust => c.igTextDisabled("Tan: continental. Blue: oceanic, darker = older."),
         .age => c.igTextDisabled("Sea-floor age: red 0 -> yellow -> green -> blue 200 Myr."),
-        .speed => c.igTextDisabled("Plate speed: 0 (dark) -> 10 cm/yr (yellow), Earth radius."),
+        .speed => c.igTextDisabled("Plate speed: 0 (dark) -> 10 cm/yr (yellow)."),
     }
     _ = c.igCheckbox("Boundaries", &pu.display.boundaries);
     if (pu.display.boundaries) {
@@ -386,14 +538,12 @@ fn drawPlateControls(gpu: *Gpu, sim: *Plates, ui: *Ui, pu: *PlateUi, frame_ms: f
         c.igTextColored(.{ .x = 1.0, .y = 0.88, .z = 0.2, .w = 1 }, "transform");
     }
     _ = c.igCheckbox("Velocity arrows", &pu.display.arrows);
-
-    drawViewControls(ui);
 }
 
 fn drawRotationControls(gpu: *Gpu, sim: *RotationTest, ui: *Ui, frame_ms: f64) void {
     defer c.igEnd();
     if (!c.igBegin(controls_title, null, 0)) return;
-    drawStats(gpu, sim.n, rotation_test.halo, sim.fieldBytes(), frame_ms);
+    drawStats(gpu, .{ .kind = .sphere, .n = sim.n }, rotation_test.halo, sim.fieldBytes(), frame_ms);
 
     if (c.igButton(if (ui.running) "Pause" else "Run", .{ .x = 90, .y = 0 })) ui.running = !ui.running;
     c.igSameLine(0, -1);
@@ -411,37 +561,54 @@ fn drawRotationControls(gpu: *Gpu, sim: *RotationTest, ui: *Ui, frame_ms: f64) v
     var cubic = sim.params.cubic != 0;
     if (c.igCheckbox("Bicubic sampling", &cubic)) sim.params.cubic = @intFromBool(cubic);
     if (c.igSliderInt("Stripes", &ui.stripe_count, 1, 16, "%d", 0)) ui.reset_requested = true;
-    drawViewControls(ui);
+    drawViewControls(ui, .sphere);
 }
 
-fn drawGlobe(views: *Views, ui: *Ui) void {
+/// The globe (orbit, zoom) or the torus map (pan, zoom).
+fn drawMainView(views: *Views, ui: *Ui, title: [*:0]const u8) void {
     defer c.igEnd();
-    if (!c.igBegin(globe_title, null, c.ImGuiWindowFlags_NoScrollbar | c.ImGuiWindowFlags_NoScrollWithMouse)) return;
+    if (!c.igBegin(title, null, c.ImGuiWindowFlags_NoScrollbar | c.ImGuiWindowFlags_NoScrollWithMouse)) return;
 
     const avail = c.igGetContentRegionAvail();
     const side = @max(64, @min(avail.x, avail.y));
     centerItem(avail, .{ .x = side, .y = side });
-    c.igImage(textureRef(views.globe.view), .{ .x = side, .y = side }, .{ .x = 0, .y = 0 }, .{ .x = 1, .y = 1 });
+    c.igImage(textureRef(views.main().view), .{ .x = side, .y = side }, .{ .x = 0, .y = 0 }, .{ .x = 1, .y = 1 });
 
     const mouse = c.ui_backend_mouse();
-    if (c.igIsItemHovered(0)) {
-        if (c.igIsMouseClicked_Bool(0, false)) ui.orbiting = true;
-        if (mouse.wheel != 0) ui.camera.zoom(mouse.wheel);
-    }
-    if (ui.orbiting) {
-        if (c.igIsMouseDown_Nil(0)) ui.camera.orbit(mouse.dx, mouse.dy) else ui.orbiting = false;
+    const hovered = c.igIsItemHovered(0);
+    switch (views.*) {
+        .sphere => {
+            if (hovered) {
+                if (c.igIsMouseClicked_Bool(0, false)) ui.orbiting = true;
+                if (mouse.wheel != 0) ui.camera.zoom(mouse.wheel);
+            }
+            if (ui.orbiting) {
+                if (c.igIsMouseDown_Nil(0)) ui.camera.orbit(mouse.dx, mouse.dy) else ui.orbiting = false;
+            }
+        },
+        .torus => {
+            if (hovered) {
+                if (c.igIsMouseClicked_Bool(0, false)) ui.panning = true;
+                if (mouse.wheel != 0) ui.map.zoom(mouse.wheel);
+            }
+            if (ui.panning) {
+                if (c.igIsMouseDown_Nil(0)) ui.map.pan(mouse.dx, mouse.dy, side) else ui.panning = false;
+            }
+        },
     }
 }
 
-fn drawNet(views: *Views) void {
+/// The unfolded net, or the whole torus with its chunk grid.
+fn drawOverview(views: *Views, title: [*:0]const u8) void {
     defer c.igEnd();
-    if (!c.igBegin(net_title, null, c.ImGuiWindowFlags_NoScrollbar)) return;
+    if (!c.igBegin(title, null, c.ImGuiWindowFlags_NoScrollbar)) return;
 
+    const target = views.overview();
     const avail = c.igGetContentRegionAvail();
-    const aspect = @as(f32, @floatFromInt(views.net.width)) / @as(f32, @floatFromInt(views.net.height));
+    const aspect = target.aspect();
     const w = @max(64, @min(avail.x, avail.y * aspect));
     centerItem(avail, .{ .x = w, .y = w / aspect });
-    c.igImage(textureRef(views.net.view), .{ .x = w, .y = w / aspect }, .{ .x = 0, .y = 0 }, .{ .x = 1, .y = 1 });
+    c.igImage(textureRef(target.view), .{ .x = w, .y = w / aspect }, .{ .x = 0, .y = 0 }, .{ .x = 1, .y = 1 });
 }
 
 /// Moves the cursor so an item of `size` sits centred in the `avail` region.

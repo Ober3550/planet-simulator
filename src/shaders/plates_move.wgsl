@@ -1,6 +1,6 @@
 // Moves every plate rigidly from the keyframe to the current time.
 //
-// Gather form: for texel p and each plate k, rotate p back by k's rotation since
+// Gather form: for texel p and each plate k, move p back by k's motion since
 // the keyframe and look up who owned that departure point then. Plate k claims
 // p if it owned its own departure point. Then:
 //   - no claimant: the plates pulled apart here. New oceanic crust (age 0) forms.
@@ -12,7 +12,7 @@
 //     crust is too buoyant to subduct: if any claimant brings it, it is scraped
 //     off onto the overriding plate (an accreted terrane).
 //
-// Plates move by exact rotations from the keyframe, so sub-texel motion
+// Plates move by exact rigid motions from the keyframe, so sub-texel motion
 // accumulates correctly. Re-sampling only happens when the keyframe is renewed
 // (once the slowest plate has moved several texels; see Plates.advance).
 
@@ -28,7 +28,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         return;
     }
     let xy = vec2i(id.xy);
-    let p = ico_forward(id.z, texel_st(xy));
+    let p = topo_forward(id.z, texel_st(xy));
     let out = field_index(id.z, xy);
 
     var winner = no_plate;
@@ -36,7 +36,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     var winner_age = 0.0;
     var continental = 0.0;
     for (var k = 0u; k < params.plate_count; k++) {
-        let i = nearest_index(ico_inverse(plate_departure(k, p)));
+        let i = nearest_index(topo_inverse(plate_departure(k, p)));
         if (key_plate[i] != k) {
             continue;
         }

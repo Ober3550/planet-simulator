@@ -1,5 +1,6 @@
-// Shared declarations for the tectonic plate kernels. Append after icosphere.wgsl.
-// Layouts must match `Params` and `PlateGpu` in src/sim/plates.zig.
+// Shared declarations for the tectonic plate kernels. Topology-independent:
+// append after a topology (sphere_topology.wgsl or flat_topology.wgsl) and
+// noise.wgsl. Layouts must match `Params` and `PlateGpu` in src/sim/plates.zig.
 
 struct PlateParams {
     plate_count: u32,
@@ -12,12 +13,12 @@ struct PlateParams {
     t_anchor: f32,        // Myr since the keyframe was taken
     transform_ratio: f32, // |normal| < ratio·|v_rel| counts as a transform boundary
     boundary_width: f32,  // texels either side of a plate edge marked as boundary
+    km_per_unit: f32,     // world unit in km (planet radius, or torus width)
     _pad0: f32,
-    _pad1: f32,
 }
 
 struct Plate {
-    omega: vec4f,  // xyz: angular velocity (rad/Myr), w: its magnitude
+    motion: vec4f, // rigid motion (see topo_rigid_velocity); w: speed in world units/Myr
     centre: vec4f, // xyz: Voronoi seed, w: additive weight (larger = bigger plate)
     colour: vec4f, // rgb: display colour, a: buoyancy rank (higher stays on top)
 }
@@ -33,25 +34,14 @@ const boundary_divergent = 1u;
 const boundary_convergent = 2u;
 const boundary_transform = 3u;
 
-// Surface velocity of plate k at p (radians of arc per Myr), v = ω × p.
+// Surface velocity of plate k at p (world units per Myr).
 fn plate_velocity(k: u32, p: vec3f) -> vec3f {
-    return cross(plates[k].omega.xyz, p);
-}
-
-// Rotates p about the unit `axis` by `angle` (Rodrigues).
-fn rotate(p: vec3f, axis: vec3f, angle: f32) -> vec3f {
-    let c = cos(angle);
-    let s = sin(angle);
-    return p * c + cross(axis, p) * s + axis * dot(axis, p) * (1.0 - c);
+    return topo_rigid_velocity(plates[k].motion, p);
 }
 
 // Where the material of plate k that is now at p sat when the keyframe was taken.
 fn plate_departure(k: u32, p: vec3f) -> vec3f {
-    let w = plates[k].omega;
-    if (w.w <= 0.0) {
-        return p;
-    }
-    return normalize(rotate(p, w.xyz / w.w, -w.w * params.t_anchor));
+    return topo_rigid_departure(plates[k].motion, p, params.t_anchor);
 }
 
 // Classifies a boundary from the neighbour's velocity relative to this plate and
@@ -82,52 +72,4 @@ fn nearest_index(tc: TileCoord) -> u32 {
 
 fn texel_st(xy: vec2i) -> vec2f {
     return (vec2f(xy) + 0.5) / f32(grid_n());
-}
-
-// ── Seeded noise ────────────────────────────────────────────────────────────
-
-fn hash_u32(x: u32) -> u32 {
-    // PCG output permutation
-    var h = x * 747796405u + 2891336453u;
-    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
-    return (h >> 22u) ^ h;
-}
-
-fn hash3(i: vec3i, seed: u32) -> u32 {
-    return hash_u32(bitcast<u32>(i.x) ^ hash_u32(bitcast<u32>(i.y) ^ hash_u32(bitcast<u32>(i.z) ^ hash_u32(seed))));
-}
-
-fn lattice_gradient(i: vec3i, seed: u32) -> vec3f {
-    let h = hash3(i, seed);
-    let v = vec3f(f32(h & 1023u), f32((h >> 10u) & 1023u), f32((h >> 20u) & 1023u)) / 511.5 - 1.0;
-    return v;
-}
-
-// 3D gradient noise, roughly in [-1, 1].
-fn gradient_noise(x: vec3f, seed: u32) -> f32 {
-    let i = vec3i(floor(x));
-    let f = x - floor(x);
-    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    var corners: array<f32, 8>;
-    for (var c = 0; c < 8; c++) {
-        let o = vec3i(c & 1, (c >> 1) & 1, (c >> 2) & 1);
-        corners[c] = dot(lattice_gradient(i + o, seed), f - vec3f(o));
-    }
-    let x00 = mix(corners[0], corners[1], u.x);
-    let x10 = mix(corners[2], corners[3], u.x);
-    let x01 = mix(corners[4], corners[5], u.x);
-    let x11 = mix(corners[6], corners[7], u.x);
-    return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z);
-}
-
-fn fbm(x: vec3f, seed: u32) -> f32 {
-    var sum = 0.0;
-    var amp = 0.5;
-    var q = x;
-    for (var o = 0u; o < 5u; o++) {
-        sum += amp * gradient_noise(q, seed + o * 1013u);
-        q = q * 2.03 + vec3f(1.7, 9.2, 4.1);
-        amp *= 0.5;
-    }
-    return sum;
 }

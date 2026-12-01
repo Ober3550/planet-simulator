@@ -1,4 +1,4 @@
-//! Milestone 1: Voronoi tectonic plates on the icosphere.
+//! Milestone 1: Voronoi tectonic plates, on the icosphere or the flat torus.
 //!
 //! A run is fully determined by its `Config` (seed, plate count, shape and
 //! motion parameters, Myr per iteration) and the number of iterations run:
@@ -7,10 +7,11 @@
 //! - **Generation.** The seed drives plate centres, sizes, Euler poles, speeds
 //!   and colours (here, on the CPU) and the noise used for domain warping and
 //!   continents (on the GPU, via `Params.seed`). Plates are an additively
-//!   weighted spherical Voronoi partition of the domain-warped sphere, which
-//!   gives a mix of large and small plates with natural outlines.
-//! - **Motion.** Each plate rotates rigidly about its Euler pole, `v = ω × p`.
-//!   The state at the last *keyframe* is kept, and each iteration rotates every
+//!   weighted Voronoi partition of the domain-warped world, which gives a mix
+//!   of large and small plates with natural outlines.
+//! - **Motion.** Plates move rigidly: on the sphere each rotates about its
+//!   Euler pole (`v = ω × p`); on the torus each drifts in a straight line.
+//!   The state at the last *keyframe* is kept, and each iteration moves every
 //!   plate exactly from that keyframe (see plates_move.wgsl). Renewing the
 //!   keyframe re-samples plate ids to the nearest texel, which rounds each
 //!   plate's motion by up to half a texel. Keyframes are therefore renewed only
@@ -18,32 +19,57 @@
 //!   to a few percent of the motion.
 //! - **Boundaries** are classified per texel as divergent, convergent or
 //!   transform from the relative velocity of the two plates.
+//!
+//! The kernels only use the `topo_*` interface (sphere_topology.wgsl,
+//! flat_topology.wgsl), so the same physics runs on both worlds.
 
 const std = @import("std");
 const c = @import("c");
 const gpu_mod = @import("../gpu.zig");
 const Gpu = gpu_mod.Gpu;
 const icosphere = @import("../topology/icosphere.zig");
+const flat = @import("../topology/flat.zig");
+const grid_mod = @import("../topology/grid.zig");
+pub const Grid = grid_mod.Grid;
+pub const Kind = grid_mod.Kind;
 
 pub const max_plates = 64;
 pub const halo = 2;
 
 /// The slowest plate moves this many texels between keyframes.
 const anchor_texels = 6.0;
-/// Arc length of one tile side (an icosahedron edge), in radians.
-const tile_arc = 1.1071487177940904;
+/// Kilometres per degree of arc on an Earth-sized planet: plate speeds are
+/// drawn in degrees/Myr at Earth's radius, then converted to each world.
+const km_per_degree = 6371.0 * std.math.pi / 180.0;
 
-const shader_common = @embedFile("../shaders/icosphere.wgsl") ++ @embedFile("../shaders/plates_common.wgsl");
+fn shaderPrelude(comptime kind: Kind) []const u8 {
+    const topology = switch (kind) {
+        .sphere => @embedFile("../shaders/icosphere.wgsl") ++ @embedFile("../shaders/sphere_topology.wgsl"),
+        .torus => @embedFile("../shaders/flat_topology.wgsl"),
+    };
+    return topology ++ @embedFile("../shaders/noise.wgsl") ++ @embedFile("../shaders/plates_common.wgsl");
+}
+
+fn shader(kind: Kind, comptime file: []const u8) []const u8 {
+    return switch (kind) {
+        inline else => |k| comptime shaderPrelude(k) ++ @embedFile("../shaders/" ++ file),
+    };
+}
 
 pub const Config = struct {
     seed: u32 = 1,
+    /// Sphere radius, in km. Sets plate angular speeds and the speed display.
+    radius_km: f32 = 6371,
+    /// Torus side length, in km. 22 585 km gives Earth's surface area.
+    width_km: f32 = 20000,
     plate_count: u32 = 14,
     /// Domain-warp strength and frequency for plate outlines.
     warp: f32 = 0.3,
     warp_frequency: f32 = 1.6,
     /// Noise threshold for continental crust; higher means less land.
     continent_level: f32 = 0.06,
-    /// Plate angular speeds are drawn from [0.15, 1.0] deg/Myr, times this.
+    /// Plate speeds are drawn from [0.15, 1.0] deg/Myr at Earth's radius
+    /// (1.7 to 11 cm/yr), times this.
     speed_scale: f32 = 1.0,
     /// Simulated time per iteration.
     myr_per_iteration: f32 = 0.5,
@@ -55,9 +81,10 @@ pub const Boundary = enum(u32) { none = 0, divergent = 1, convergent = 2, transf
 
 /// Must match `Plate` in plates_common.wgsl.
 pub const PlateGpu = extern struct {
-    /// xyz: angular velocity (rad/Myr), w: its magnitude.
-    omega: [4]f32,
-    /// xyz: Voronoi seed on the unit sphere, w: additive weight.
+    /// Rigid motion. Sphere: xyz angular velocity (rad/Myr). Torus: xy drift
+    /// velocity (widths/Myr). w: the speed, in world units per Myr.
+    motion: [4]f32,
+    /// xyz: Voronoi seed (unit sphere, or (x, y, 0) on the torus), w: additive weight.
     centre: [4]f32,
     /// rgb: display colour, a: buoyancy rank in [0, 1). Where two plates overlap
     /// on crust of the same type, the less buoyant one subducts.
@@ -76,7 +103,8 @@ pub const Params = extern struct {
     t_anchor: f32 = 0,
     transform_ratio: f32 = 0.5,
     boundary_width: f32 = 1.5,
-    _pad: [2]f32 = .{ 0, 0 },
+    km_per_unit: f32 = 6371,
+    _pad: f32 = 0,
 };
 
 pub const flag_boundaries: u32 = 1;
@@ -93,7 +121,7 @@ pub const DisplayOptions = struct {
 
 const V3 = @Vector(3, f64);
 
-fn randomUnit(r: std.Random) V3 {
+fn randomSphere(r: std.Random) V3 {
     // Uniform on the sphere: z uniform in [-1, 1], longitude uniform.
     const z = r.float(f64) * 2 - 1;
     const lon = r.float(f64) * 2 * std.math.pi;
@@ -118,8 +146,31 @@ fn hsv(h: f64, s: f64, v: f64) [3]f32 {
     return .{ @floatCast(rgb[0]), @floatCast(rgb[1]), @floatCast(rgb[2]) };
 }
 
+fn randomPoint(kind: Kind, r: std.Random) V3 {
+    return switch (kind) {
+        .sphere => randomSphere(r),
+        .torus => .{ r.float(f64), r.float(f64), 0 },
+    };
+}
+
+/// 0 for coincident points, growing with distance (sphere-scaled on the torus).
+fn separation(kind: Kind, a: V3, b: V3) f64 {
+    return switch (kind) {
+        .sphere => 1 - @reduce(.Add, a * b),
+        .torus => 1 - flat.similarity(a, b),
+    };
+}
+
+/// World size in km per world unit: the sphere's radius or the torus' width.
+pub fn kmPerUnit(kind: Kind, cfg: Config) f64 {
+    return switch (kind) {
+        .sphere => cfg.radius_km,
+        .torus => cfg.width_km,
+    };
+}
+
 /// The plate table for a config. Only the first `cfg.plate_count` entries are used.
-pub fn generatePlates(cfg: Config) [max_plates]PlateGpu {
+pub fn generatePlates(kind: Kind, cfg: Config) [max_plates]PlateGpu {
     var prng = std.Random.DefaultPrng.init(cfg.seed);
     const r = prng.random();
     var out = std.mem.zeroes([max_plates]PlateGpu);
@@ -127,12 +178,12 @@ pub fn generatePlates(cfg: Config) [max_plates]PlateGpu {
     const count = @min(cfg.plate_count, max_plates);
     for (out[0..count], 0..) |*plate, k| {
         // Best of a few candidates: keeps seeds from clumping while staying random.
-        var centre = randomUnit(r);
+        var centre = randomPoint(kind, r);
         var best_gap: f64 = -1;
         for (0..3) |_| {
-            const cand = randomUnit(r);
+            const cand = randomPoint(kind, r);
             var gap: f64 = 2;
-            for (out[0..k]) |prev| gap = @min(gap, 1 - @reduce(.Add, cand * V3{ prev.centre[0], prev.centre[1], prev.centre[2] }));
+            for (out[0..k]) |prev| gap = @min(gap, separation(kind, cand, .{ prev.centre[0], prev.centre[1], prev.centre[2] }));
             if (gap > best_gap) {
                 best_gap = gap;
                 centre = cand;
@@ -140,14 +191,24 @@ pub fn generatePlates(cfg: Config) [max_plates]PlateGpu {
         }
         const weight = 0.2 * r.float(f64) * r.float(f64); // mostly small, a few large plates
 
-        const pole = randomUnit(r);
-        const deg_per_myr = (0.15 + 0.85 * r.float(f64)) * cfg.speed_scale;
-        const w = std.math.degreesToRadians(deg_per_myr);
+        // Speed in km/Myr, then in world units/Myr.
+        const direction = randomSphere(r);
+        const km_per_myr = (0.15 + 0.85 * r.float(f64)) * cfg.speed_scale * km_per_degree;
+        const speed = km_per_myr / kmPerUnit(kind, cfg);
+        const motion: [4]f64 = switch (kind) {
+            // Euler pole: angular speed = surface speed at the equator / radius.
+            .sphere => .{ direction[0] * speed, direction[1] * speed, direction[2] * speed, speed },
+            // Drift: a random heading in the plane.
+            .torus => blk: {
+                const heading = std.math.atan2(direction[1], direction[0]);
+                break :blk .{ @cos(heading) * speed, @sin(heading) * speed, 0, speed };
+            },
+        };
 
         const buoyancy = r.float(f64);
         const colour = hsv(@mod(hue0 + @as(f64, @floatFromInt(k)) * 0.618033988749895, 1.0), 0.55, 0.85);
         plate.* = .{
-            .omega = .{ @floatCast(pole[0] * w), @floatCast(pole[1] * w), @floatCast(pole[2] * w), @floatCast(w) },
+            .motion = .{ @floatCast(motion[0]), @floatCast(motion[1]), @floatCast(motion[2]), @floatCast(motion[3]) },
             .centre = .{ @floatCast(centre[0]), @floatCast(centre[1]), @floatCast(centre[2]), @floatCast(weight) },
             .colour = .{ colour[0], colour[1], colour[2], @floatCast(buoyancy) },
         };
@@ -156,13 +217,13 @@ pub fn generatePlates(cfg: Config) [max_plates]PlateGpu {
 }
 
 /// Keyframe interval in Myr: the time for the slowest moving plate to move
-/// `anchor_texels` at tile size `n`.
-pub fn anchorInterval(plates: []const PlateGpu, n: u32) f64 {
-    var min_w: f64 = std.math.inf(f64);
+/// `anchor_texels` on `grid`.
+pub fn anchorInterval(plates: []const PlateGpu, grid: Grid) f64 {
+    var min_speed: f64 = std.math.inf(f64);
     for (plates) |p| {
-        if (p.omega[3] > 0) min_w = @min(min_w, p.omega[3]);
+        if (p.motion[3] > 0) min_speed = @min(min_speed, p.motion[3]);
     }
-    return anchor_texels * tile_arc / @as(f64, @floatFromInt(n)) / min_w;
+    return anchor_texels * grid.texelUnits() / min_speed;
 }
 
 /// CPU reference for `classify` in plates_common.wgsl.
@@ -177,7 +238,7 @@ pub fn classify(v_rel: V3, normal: V3, transform_ratio: f64) Boundary {
 // ── GPU state ───────────────────────────────────────────────────────────────
 
 pub const Plates = struct {
-    n: u32,
+    grid: Grid,
     config: Config,
     params: Params,
     plate_table: [max_plates]PlateGpu,
@@ -211,17 +272,16 @@ pub const Plates = struct {
     anchor_interval: f64 = 0,
     keyframes: u64 = 0,
 
-    pub fn init(gpu: *Gpu, n: u32, config: Config) Plates {
-        const topo = icosphere.gpuTopology(n, halo);
-        const texels: u64 = @as(u64, topo.grid[3]) * icosphere.tile_count;
+    pub fn init(gpu: *Gpu, grid: Grid, config: Config) Plates {
+        const texels = grid.totalTexels(halo);
         const storage = c.WGPUBufferUsage_Storage | c.WGPUBufferUsage_CopyDst | c.WGPUBufferUsage_CopySrc;
 
         var self: Plates = .{
-            .n = n,
+            .grid = grid,
             .config = config,
             .params = .{ .plate_count = 0, .seed = 0, .warp = 0, .warp_frequency = 0, .continent_level = 0 },
             .plate_table = undefined,
-            .topology = gpu.buffer("plates topology", c.WGPUBufferUsage_Uniform | c.WGPUBufferUsage_CopyDst, @sizeOf(icosphere.GpuTopology)),
+            .topology = undefined,
             .params_buffer = gpu.buffer("plate params", c.WGPUBufferUsage_Uniform | c.WGPUBufferUsage_CopyDst, @sizeOf(Params)),
             .plates_buffer = gpu.buffer("plate table", c.WGPUBufferUsage_Storage | c.WGPUBufferUsage_CopyDst, @sizeOf([max_plates]PlateGpu)),
             .key_plate = gpu.buffer("key plate", storage, texels * 4),
@@ -230,18 +290,21 @@ pub const Plates = struct {
             .cur_crust = gpu.buffer("crust", storage, texels * 8),
             .boundary = gpu.buffer("boundary", storage, texels * 4),
             .display = gpu.buffer("plates display", storage, texels * 4),
-            .init_pipeline = gpu.computePipeline("plates init", shader_common ++ @embedFile("../shaders/plates_init.wgsl")),
-            .move_pipeline = gpu.computePipeline("plates move", shader_common ++ @embedFile("../shaders/plates_move.wgsl")),
-            .boundary_pipeline = gpu.computePipeline("plates boundary", shader_common ++ @embedFile("../shaders/plates_boundary.wgsl")),
-            .display_pipeline = gpu.computePipeline("plates display", shader_common ++ @embedFile("../shaders/plates_display.wgsl")),
-            .fill_pipeline = gpu.computePipeline("plates fill", shader_common ++ @embedFile("../shaders/plates_fill.wgsl")),
+            .init_pipeline = gpu.computePipeline("plates init", shader(grid.kind, "plates_init.wgsl")),
+            .move_pipeline = gpu.computePipeline("plates move", shader(grid.kind, "plates_move.wgsl")),
+            .boundary_pipeline = gpu.computePipeline("plates boundary", shader(grid.kind, "plates_boundary.wgsl")),
+            .display_pipeline = gpu.computePipeline("plates display", shader(grid.kind, "plates_display.wgsl")),
+            .fill_pipeline = gpu.computePipeline("plates fill", shader(grid.kind, "plates_fill.wgsl")),
             .init_group = undefined,
             .move_group = undefined,
             .boundary_group = undefined,
             .display_group = undefined,
             .fill_groups = undefined,
         };
-        c.wgpuQueueWriteBuffer(gpu.queue, self.topology, 0, &topo, @sizeOf(icosphere.GpuTopology));
+        switch (grid.kind) {
+            .sphere => self.topology = gpu.uniformBuffer("plates topology", icosphere.gpuTopology(grid.n, halo)),
+            .torus => self.topology = gpu.uniformBuffer("plates topology", flat.gpuTopology(grid.tiles_per_side, grid.n, halo)),
+        }
 
         const common = [_]Gpu.Binding{ .{ .buffer = self.topology }, .{ .buffer = self.params_buffer }, .{ .buffer = self.plates_buffer } };
         self.init_group = makeGroup(gpu, self.init_pipeline, &(common ++ [_]Gpu.Binding{ .{ .buffer = self.key_plate }, .{ .buffer = self.key_crust } }));
@@ -293,29 +356,30 @@ pub const Plates = struct {
     pub fn regenerate(self: *Plates, gpu: *Gpu, config: Config) void {
         self.config = config;
         self.config.plate_count = std.math.clamp(config.plate_count, 2, max_plates);
-        self.plate_table = generatePlates(self.config);
+        self.plate_table = generatePlates(self.grid.kind, self.config);
         self.params = .{
             .plate_count = self.config.plate_count,
             .seed = self.config.seed,
             .warp = self.config.warp,
             .warp_frequency = self.config.warp_frequency,
             .continent_level = self.config.continent_level,
+            .km_per_unit = @floatCast(kmPerUnit(self.grid.kind, self.config)),
             .layer = self.params.layer,
             .flags = self.params.flags,
         };
         self.iteration = 0;
         self.t_anchor = 0;
         self.keyframes = 0;
-        self.anchor_interval = anchorInterval(self.plates(), self.n);
+        self.anchor_interval = anchorInterval(self.plates(), self.grid);
         c.wgpuQueueWriteBuffer(gpu.queue, self.plates_buffer, 0, &self.plate_table, @sizeOf([max_plates]PlateGpu));
         c.wgpuQueueWriteBuffer(gpu.queue, self.params_buffer, 0, &self.params, @sizeOf(Params));
 
         const encoder = c.wgpuDeviceCreateCommandEncoder(gpu.device, null);
         defer c.wgpuCommandEncoderRelease(encoder);
         const pass = c.wgpuCommandEncoderBeginComputePass(encoder, null);
-        gpu_mod.dispatchTiles(pass, self.init_pipeline, self.init_group, self.n);
-        gpu_mod.dispatchTiles(pass, self.move_pipeline, self.move_group, self.n);
-        gpu_mod.dispatchTiles(pass, self.boundary_pipeline, self.boundary_group, self.n);
+        gpu_mod.dispatchTiles(pass, self.init_pipeline, self.init_group, self.grid.n, self.grid.tileCount());
+        gpu_mod.dispatchTiles(pass, self.move_pipeline, self.move_group, self.grid.n, self.grid.tileCount());
+        gpu_mod.dispatchTiles(pass, self.boundary_pipeline, self.boundary_group, self.grid.n, self.grid.tileCount());
         c.wgpuComputePassEncoderEnd(pass);
         c.wgpuComputePassEncoderRelease(pass);
         submit(gpu, encoder);
@@ -335,11 +399,11 @@ pub const Plates = struct {
             const keyframe = self.t_anchor >= self.anchor_interval * (1 - 1e-9);
 
             var pass = c.wgpuCommandEncoderBeginComputePass(encoder, null);
-            gpu_mod.dispatchTiles(pass, self.move_pipeline, self.move_group, self.n);
+            gpu_mod.dispatchTiles(pass, self.move_pipeline, self.move_group, self.grid.n, self.grid.tileCount());
             if (keyframe) {
                 // Close the rifts. An even number of ping-pong passes leaves the
                 // result in cur_plate.
-                for (0..self.fillPasses()) |i| gpu_mod.dispatchTiles(pass, self.fill_pipeline, self.fill_groups[i % 2], self.n);
+                for (0..self.fillPasses()) |i| gpu_mod.dispatchTiles(pass, self.fill_pipeline, self.fill_groups[i % 2], self.grid.n, self.grid.tileCount());
             }
             c.wgpuComputePassEncoderEnd(pass);
             c.wgpuComputePassEncoderRelease(pass);
@@ -354,7 +418,7 @@ pub const Plates = struct {
             }
 
             pass = c.wgpuCommandEncoderBeginComputePass(encoder, null);
-            gpu_mod.dispatchTiles(pass, self.boundary_pipeline, self.boundary_group, self.n);
+            gpu_mod.dispatchTiles(pass, self.boundary_pipeline, self.boundary_group, self.grid.n, self.grid.tileCount());
             c.wgpuComputePassEncoderEnd(pass);
             c.wgpuComputePassEncoderRelease(pass);
             submit(gpu, encoder);
@@ -364,10 +428,9 @@ pub const Plates = struct {
     /// Rift-closing passes needed at a keyframe: a rift is at most as wide as
     /// the fastest plate moved since the last keyframe. Always even.
     fn fillPasses(self: *const Plates) usize {
-        var max_w: f64 = 0;
-        for (self.plates()) |p| max_w = @max(max_w, p.omega[3]);
-        const texel = tile_arc / @as(f64, @floatFromInt(self.n));
-        const passes: usize = @intFromFloat(@ceil(max_w * self.t_anchor / texel) + 2);
+        var max_speed: f64 = 0;
+        for (self.plates()) |p| max_speed = @max(max_speed, p.motion[3]);
+        const passes: usize = @intFromFloat(@ceil(max_speed * self.t_anchor / self.grid.texelUnits()) + 2);
         return passes + passes % 2;
     }
 
@@ -379,7 +442,7 @@ pub const Plates = struct {
         c.wgpuQueueWriteBuffer(gpu.queue, self.params_buffer, 0, &self.params, @sizeOf(Params));
 
         const pass = c.wgpuCommandEncoderBeginComputePass(encoder, null);
-        gpu_mod.dispatchTiles(pass, self.display_pipeline, self.display_group, self.n + 2 * halo);
+        gpu_mod.dispatchTiles(pass, self.display_pipeline, self.display_group, self.grid.n + 2 * halo, self.grid.tileCount());
         c.wgpuComputePassEncoderEnd(pass);
         c.wgpuComputePassEncoderRelease(pass);
     }
@@ -396,36 +459,51 @@ pub const Plates = struct {
 const testing = std.testing;
 
 test "plate generation is deterministic per seed" {
-    const a = generatePlates(.{ .seed = 42 });
-    const b = generatePlates(.{ .seed = 42 });
-    const other = generatePlates(.{ .seed = 43 });
+    const a = generatePlates(.sphere, .{ .seed = 42 });
+    const b = generatePlates(.sphere, .{ .seed = 42 });
+    const other = generatePlates(.sphere, .{ .seed = 43 });
     try testing.expectEqualSlices(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
     try testing.expect(!std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&other)));
 }
 
 test "generated plates: unit centres, consistent omega, speeds and weights in range" {
     const cfg: Config = .{ .seed = 7, .plate_count = 20, .speed_scale = 2 };
-    const table = generatePlates(cfg);
+    const table = generatePlates(.sphere, cfg);
     for (table[0..cfg.plate_count]) |p| {
         const centre = V3{ p.centre[0], p.centre[1], p.centre[2] };
         try testing.expectApproxEqAbs(@as(f64, 1), @sqrt(@reduce(.Add, centre * centre)), 1e-6);
-        const w = V3{ p.omega[0], p.omega[1], p.omega[2] };
-        try testing.expectApproxEqRel(@as(f64, p.omega[3]), @sqrt(@reduce(.Add, w * w)), 1e-5);
-        const deg = std.math.radiansToDegrees(@as(f64, p.omega[3]));
-        try testing.expect(deg >= 0.15 * 2 - 1e-6 and deg <= 1.0 * 2 + 1e-6);
+        const w = V3{ p.motion[0], p.motion[1], p.motion[2] };
+        try testing.expectApproxEqRel(@as(f64, p.motion[3]), @sqrt(@reduce(.Add, w * w)), 1e-5);
+        // At Earth's radius, angular speed in degrees/Myr is the drawn speed.
+        const deg = std.math.radiansToDegrees(@as(f64, p.motion[3]));
+        try testing.expect(deg >= 0.15 * 2 - 1e-4 and deg <= 1.0 * 2 + 1e-4);
         try testing.expect(p.centre[3] >= 0 and p.centre[3] <= 0.2);
     }
-    // Unused entries stay zeroed (a zero ω means "doesn't move" in the shaders).
-    try testing.expectEqual(@as(f32, 0), table[cfg.plate_count].omega[3]);
+    // Unused entries stay zeroed (zero motion means "doesn't move" in the shaders).
+    try testing.expectEqual(@as(f32, 0), table[cfg.plate_count].motion[3]);
+}
+
+test "torus plates: centres in the unit square, planar drift at the same km speeds" {
+    const cfg: Config = .{ .seed = 7, .plate_count = 20 };
+    const torus = generatePlates(.torus, cfg);
+    for (torus[0..cfg.plate_count]) |p| {
+        try testing.expect(p.centre[0] >= 0 and p.centre[0] < 1 and p.centre[1] >= 0 and p.centre[1] < 1);
+        try testing.expectEqual(@as(f32, 0), p.centre[2]);
+        try testing.expectEqual(@as(f32, 0), p.motion[2]);
+        try testing.expectApproxEqRel(@as(f64, p.motion[3]), @sqrt(@as(f64, p.motion[0] * p.motion[0] + p.motion[1] * p.motion[1])), 1e-5);
+        const cm_per_yr = p.motion[3] * cfg.width_km / 10.0;
+        try testing.expect(cm_per_yr >= 0.15 * km_per_degree / 10.0 - 1e-3 and cm_per_yr <= km_per_degree / 10.0 + 1e-3);
+    }
 }
 
 test "keyframe interval moves the slowest plate anchor_texels" {
-    const table = generatePlates(.{ .seed = 3, .plate_count = 10 });
-    const n: u32 = 256;
-    const interval = anchorInterval(table[0..10], n);
-    var min_w: f64 = std.math.inf(f64);
-    for (table[0..10]) |p| min_w = @min(min_w, p.omega[3]);
-    try testing.expectApproxEqRel(anchor_texels * tile_arc / @as(f64, n), min_w * interval, 1e-9);
+    for ([_]Grid{ .{ .kind = .sphere, .n = 256 }, .{ .kind = .torus, .n = 128, .tiles_per_side = 4 } }) |grid| {
+        const table = generatePlates(grid.kind, .{ .seed = 3, .plate_count = 10 });
+        const interval = anchorInterval(table[0..10], grid);
+        var min_speed: f64 = std.math.inf(f64);
+        for (table[0..10]) |p| min_speed = @min(min_speed, p.motion[3]);
+        try testing.expectApproxEqRel(anchor_texels * grid.texelUnits(), min_speed * interval, 1e-9);
+    }
 }
 
 test "boundary classification" {

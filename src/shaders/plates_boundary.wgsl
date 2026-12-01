@@ -14,7 +14,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         return;
     }
     let xy = vec2i(id.xy);
-    let f = ico_frame(id.z, texel_st(xy));
+    let f = topo_frame(id.z, texel_st(xy));
     let out = field_index(id.z, xy);
     let k = cur_plate[out];
     if (k == no_plate) {
@@ -29,15 +29,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     var first_dir = vec3f(0.0);
     let dirs = array<vec3f, 4>(f.e_s, -f.e_s, f.e_t, -f.e_t);
     for (var d = 0; d < 4; d++) {
-        let q = normalize(f.p + dirs[d] * h);
-        let j = cur_plate[nearest_index(ico_inverse(q))];
+        let q = topo_step(f.p, dirs[d] * h);
+        let j = cur_plate[nearest_index(topo_inverse(q))];
         if (j == no_plate) {
             touches_rift = true;
         } else if (j != k) {
-            normal += normalize(q - f.p);
+            normal += normalize(dirs[d]);
             if (other == no_plate) {
                 other = j;
-                first_dir = normalize(q - f.p);
+                first_dir = normalize(dirs[d]);
             }
         }
     }

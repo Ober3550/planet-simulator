@@ -20,12 +20,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         dst[out] = k;
         return;
     }
-    let f = ico_frame(id.z, texel_st(xy));
+    let f = topo_frame(id.z, texel_st(xy));
     let h = 1.0 / f32(n);
     let dirs = array<vec3f, 4>(f.e_s, -f.e_s, f.e_t, -f.e_t);
     var fill = no_plate;
     for (var d = 0; d < 4; d++) {
-        let j = src[nearest_index(ico_inverse(normalize(f.p + dirs[d] * h)))];
+        let j = src[nearest_index(topo_inverse(topo_step(f.p, dirs[d] * h)))];
         if (j != no_plate) {
             fill = j;
             break;
