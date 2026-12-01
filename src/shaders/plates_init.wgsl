@@ -30,6 +30,37 @@ fn warped(p: vec3f) -> vec3f {
     return topo_warp(p, params.warp * w);
 }
 
+// Continental crust thickness (km) away from the margins, with inherited
+// structure (plan-tectonics.md, T5):
+//   - broad swells and sags (±5 km; the deepest flood, like Hudson Bay);
+//   - cratons: stable cores (a low-frequency mask) that are flat and of
+//     reference thickness, where the structure below fades out;
+//   - old orogens: worn-down belts of thickened crust (+8 km, ~+1.2 km of
+//     relief), sinuous and thousands of km long: ridged noise, peaked along
+//     the zero contours of an fBm;
+//   - rifts: narrower, rarer belts of thinned crust (−9 km, below sea level
+//     where they are deep), in some regions only;
+//   - relief at ~100 km (±1.5 km of thickness).
+// The structure adds relief, not volume: `structure_offset_km` keeps the mean
+// at ~34.6 km, as before it was added. Thicknesses stay under 45 km, so
+// relaxation (plates_relax.wgsl) keeps them.
+const structure_offset_km = -2.2;
+
+fn continental_interior_km(p: vec3f) -> f32 {
+    var t = continental_ref_km + structure_offset_km + 5.0 * clamp(2.0 * topo_fbm(p, 2.0, params.seed ^ 0x7417c4e5u), -1.0, 1.0);
+    let craton = smoothstep(0.05, 0.25, topo_fbm(p, 1.4, params.seed ^ 0x51c0a7f3u));
+    let mobile = 1.0 - craton;
+    let orogen = pow(clamp(1.0 - abs(2.0 * topo_fbm(p, 3.5, params.seed ^ 0x0e09e5a1u)), 0.0, 1.0), 6.0);
+    t += 8.0 * orogen * mobile;
+    let rift_region = smoothstep(0.0, 0.2, topo_fbm(p, 1.7, params.seed ^ 0x2f1a6c3du));
+    let rift = pow(clamp(1.0 - abs(2.0 * topo_fbm(p, 5.0, params.seed ^ 0x6b3e19c7u)), 0.0, 1.0), 12.0);
+    t -= 9.0 * rift * rift_region * mobile;
+    t += 1.5 * topo_fbm(p, 25.0, params.seed ^ 0x3d7b2e95u) * (0.4 + 0.6 * mobile);
+    // Cratons: flat, low shields.
+    t = mix(t, continental_ref_km - 1.0 + 0.5 * topo_fbm(p, 6.0, params.seed ^ 0x13579bdfu), craton);
+    return min(t, 44.0);
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3u) {
     let n = topo.grid.x;
@@ -68,7 +99,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     // the gradient. Oceanic crust is a uniform 7 km.
     var thickness = oceanic_ref_km;
     if (continental > 0.5) {
-        let interior = continental_ref_km + 6.0 * clamp(2.0 * topo_fbm(p, 3.1, params.seed ^ 0x7417c4e5u), -1.0, 1.0);
+        let interior = continental_interior_km(p);
         let px0 = topo_forward(id.z, texel_st(xy - vec2i(1, 0)));
         let px1 = topo_forward(id.z, texel_st(xy + vec2i(1, 0)));
         let py0 = topo_forward(id.z, texel_st(xy - vec2i(0, 1)));

@@ -1,6 +1,7 @@
 # Plan: tectonics changes (before erosion)
 
-Status: T0–T2 and T5a done (results under each); T3 next. All processes in
+Status: T0–T2, T5a and T5 done (results under each), and T3's relaxation
+threshold; the rest of T3 next. All processes in
 this plan and the erosion plan are implemented before any parameter tuning
 (see "Tuning, last"). Follows [terrain-progress.md](terrain-progress.md),
 which records the current numbers and why they fall short.
@@ -166,6 +167,9 @@ The highest 1% of land falls to 4.5–5.5 km. Belts widen into plateaus with
 gentler fronts, which also cuts the steepest land slopes (p99 now 153 m/km,
 Earth 44).
 
+Done with T5: only thickness above 45 km relaxes. Still to do: the
+volume-conserving spread into oceanic crust and removing the cap.
+
 Relaxation becomes a rate per Myr: passes scale with the keyframe interval,
 so belt width no longer depends on how fast the slowest plate moves (see T1).
 
@@ -270,6 +274,33 @@ uplands. Erosion then has ridges and basins to carve into valleys and fill.
 
 **Risk:** this is procedural, so it can look painted on. Keep the amplitudes
 modest and let T3 and erosion reshape them.
+
+**Done** (`continental_interior_km` in plates_init.wgsl): broad swells and
+sags (±5 km), cratons (a low-frequency mask; flat, low shields where the
+rest fades out), old orogens (+8 km along ridged noise: sinuous belts
+thousands of km long), rifts (−9 km, narrower, in some regions only) and
+±1.5 km at ~100 km. No density term for cratons yet: they are made low by
+thickness. The structure is recentred so the mean continental thickness
+stays ~35 km: the first version added 2.3 km on average, raising all land
+~340 m (land median 820 m against Earth's 421 m).
+
+Relaxation would have erased the structure (every thickness difference
+diffused at every keyframe), so T3's first part comes with it: only
+thickness above 45 km flows (flux ∝ difference of excesses, so volume is
+conserved). Over-thickened belts spread into their forelands; normal crust
+keeps its structure.
+
+| Run | Inland relief p50 (m) | Land p50 / p90 (m) | Land % | Hypsometry distance, land / whole (m) |
+|---|---|---|---|---|
+| Seed 1 | 97 → 308 | 460 / 1012 → 558 / 1308 | 32.4 → 31.5 | 288 / 658 → 233 / 654 |
+| Seed 2 | 94 → 298 | 485 / 1220 → 554 / 1314 | 31.2 → 30.7 | 276 / 646 → 227 / 642 |
+| Seed 3 | 106 → 340 | 484 / 1223 → 509 / 1448 | 32.7 → 31.1 | 258 / 517 → 197 / 507 |
+| Torus | 180 → 492 | 565 / 1563 → 646 / 1925 | 29.2 → 28.1 | 246 / 630 → 255 / 635 |
+
+Inland relief now matches Earth's (333 m). Rivers gather into fewer, larger
+channels (river texels 4.0% → 1.7% of land), though parallel D8 channels
+remain on the smoothest plains (E5). Land p90 is still under 1.5 km (T3's
+spreading and T4).
 
 ### T6. Artifacts
 
