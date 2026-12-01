@@ -4,7 +4,7 @@
 // across seams.
 
 @group(0) @binding(3) var<storage, read> cur_plate: array<u32>;
-@group(0) @binding(4) var<storage, read> cur_crust: array<vec2f>;
+@group(0) @binding(4) var<storage, read> cur_crust: array<vec4f>;
 @group(0) @binding(5) var<storage, read> boundary: array<u32>;
 @group(0) @binding(6) var<storage, read_write> display: array<u32>;
 
@@ -62,8 +62,11 @@ fn arrow_mask(tile: u32, st: vec2f, q: vec3f) -> f32 {
     return 1.0 - smoothstep(0.5 * width, width, dist);
 }
 
-fn layer_colour(k: u32, crust: vec2f, p: vec3f) -> vec3f {
+fn layer_colour(k: u32, crust: vec4f, p: vec3f) -> vec3f {
     let continental = crust.x > 0.5;
+    if (params.layer == 4u) { // height: black (low) to white (high)
+        return vec3f(relief_grey(surface_elevation(crust), params.grey_range, (params.flags & 4u) != 0u));
+    }
     if (k == no_plate && (params.layer == 0u || params.layer == 3u)) {
         return vec3f(0.16, 0.16, 0.20); // open rift: new crust not yet on a plate
     }

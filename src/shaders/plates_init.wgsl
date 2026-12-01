@@ -7,7 +7,7 @@
 // current state.
 
 @group(0) @binding(3) var<storage, read_write> key_plate: array<u32>;
-@group(0) @binding(4) var<storage, read_write> key_crust: array<vec2f>; // x: continental (0/1), y: age (Myr)
+@group(0) @binding(4) var<storage, read_write> key_crust: array<vec4f>; // see plates_common.wgsl
 
 fn warped(p: vec3f) -> vec3f {
     let f = params.warp_frequency;
@@ -42,7 +42,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let continental = select(0.0, 1.0, topo_fbm(p, 1.8, params.seed ^ 0xc0ffee11u) > params.continent_level);
     let age = 30.0 + 150.0 * clamp(0.5 + topo_fbm(p, 2.2, params.seed ^ 0x5eed5eedu), 0.0, 1.0);
 
+    // Continents start 35 ± 6 km thick, so some sit below sea level as shelves
+    // and some rise as uplands. Oceanic crust is a uniform 7 km.
+    var thickness = oceanic_ref_km;
+    if (continental > 0.5) {
+        thickness = continental_ref_km + 6.0 * clamp(2.0 * topo_fbm(p, 3.1, params.seed ^ 0x7417c4e5u), -1.0, 1.0);
+    }
+
     let i = field_index(id.z, xy);
     key_plate[i] = best;
-    key_crust[i] = vec2f(continental, age);
+    key_crust[i] = vec4f(continental, age, thickness, 0.0);
 }

@@ -11,19 +11,41 @@
 //     a boundary subducts the same way along its whole length. Continental
 //     crust is too buoyant to subduct: if any claimant brings it, it is scraped
 //     off onto the overriding plate (an accreted terrane).
+//   - converging crust thickens the overriding plate: a share (`collision`)
+//     of a subducting continent's crust, or (`arc`) of a subducting ocean's as
+//     arc volcanism. The overlap only persists at the keyframe, so each
+//     keyframe interval adds one band of thickening along the boundary;
+//     plates_relax.wgsl spreads it into a mountain belt.
 //
 // Plates move by exact rigid motions from the keyframe, so sub-texel motion
 // accumulates correctly. Re-sampling only happens when the keyframe is renewed
 // (once the slowest plate has moved several texels; see Plates.advance).
 
 @group(0) @binding(3) var<storage, read> key_plate: array<u32>;
-@group(0) @binding(4) var<storage, read> key_crust: array<vec2f>;
+@group(0) @binding(4) var<storage, read> key_crust: array<vec4f>;
 @group(0) @binding(5) var<storage, read_write> cur_plate: array<u32>;
-@group(0) @binding(6) var<storage, read_write> cur_crust: array<vec2f>;
+@group(0) @binding(6) var<storage, read_write> cur_crust: array<vec4f>;
 // Per block, a bitmask of the plates that can reach it before the next keyframe
 // (plates_reach.wgsl). Other plates are skipped: their departure point cannot
 // be one they owned. Exact, and 4–8× faster than testing every plate.
 @group(0) @binding(7) var<storage, read> reach: array<vec2u>;
+
+// Bilinear sample of the keyframe's terrain offset (crust.w). Unlike the plate
+// ids it is continuous, and nearest sampling would make it jump by a whole
+// texel's relief whenever the departure point crosses a texel edge. Clamped at
+// tile edges (the keyframe has no halos).
+fn key_offset(tc: TileCoord) -> f32 {
+    let n = grid_n();
+    let f = tc.st * f32(n) - 0.5;
+    let a = clamp(vec2i(floor(f)), vec2i(0), vec2i(n - 1));
+    let b = min(a + 1, vec2i(n - 1));
+    let t = clamp(f - vec2f(a), vec2f(0.0), vec2f(1.0));
+    let w00 = key_crust[field_index(tc.tile, a)].w;
+    let w10 = key_crust[field_index(tc.tile, vec2i(b.x, a.y))].w;
+    let w01 = key_crust[field_index(tc.tile, vec2i(a.x, b.y))].w;
+    let w11 = key_crust[field_index(tc.tile, b)].w;
+    return mix(mix(w00, w10, t.x), mix(w01, w11, t.x), t.y);
+}
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -38,31 +60,44 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     var winner = no_plate;
     var best_score = -1e30;
     var winner_age = 0.0;
+    var winner_thickness = 0.0;
+    var winner_offset = 0.0;
+    var winner_gain = 0.0;
+    var gain = 0.0;
     var continental = 0.0;
     let mask = reach[block_index(id.z, xy)];
     for (var k = 0u; k < params.plate_count; k++) {
         if ((mask[k >> 5u] & (1u << (k & 31u))) == 0u) {
             continue;
         }
-        let i = nearest_index(topo_inverse(plate_departure(k, p)));
+        let tc = topo_inverse(plate_departure(k, p));
+        let i = nearest_index(tc);
         if (key_plate[i] != k) {
             continue;
         }
         let crust = key_crust[i];
         continental = max(continental, crust.x);
+        let share = crust.z * select(params.arc, params.collision, crust.x > 0.5);
+        gain += share;
         let score = plates[k].colour.a;
         if (score > best_score) {
             best_score = score;
             winner = k;
             winner_age = crust.y;
+            winner_thickness = crust.z;
+            winner_offset = key_offset(tc);
+            winner_gain = share;
         }
     }
 
     if (winner == no_plate) {
+        // New sea floor in an open rift: oceanic, age 0, 7 km thick.
         cur_plate[out] = no_plate;
-        cur_crust[out] = vec2f(0.0, 0.0);
+        cur_crust[out] = vec4f(0.0, 0.0, oceanic_ref_km, 0.0);
     } else {
+        // Everything but the overriding plate's own share is thickening.
+        let thickness = min(winner_thickness + gain - winner_gain, params.max_thickness);
         cur_plate[out] = winner;
-        cur_crust[out] = vec2f(continental, winner_age + params.t_anchor);
+        cur_crust[out] = vec4f(continental, winner_age + params.t_anchor, thickness, winner_offset);
     }
 }

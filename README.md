@@ -239,6 +239,7 @@ The atmosphere can also run on a coarser grid than the terrain (for example 10 �
 - **Ice–albedo feedback:** ice and snow reflect more sunlight, which cools the area further. This can produce ice ages when seasons or orbital cycles are enabled.
 
 ### Hydrology and fluvial erosion
+A first pass is implemented (`src/sim/terrain.zig`; see `docs/design-decisions.md`): depression filling, D8 routing, flow accumulation and implicit stream-power erosion with hillslope diffusion and isostatic rebound, under uniform rain, on both topologies and coupled to tectonic uplift. The plan below goes further.
 - **Discharge `Q`:** precipitation minus evaporation, routed downhill and added up along the way (flow accumulation, using atomics or a multi-pass approach).
 - **Stream-power erosion:** `E = K · Q^m · S^n`, where `S` is slope, coupled to the tectonic uplift field (Cordonnier et al. 2016; Braun & Willett 2013).
 - **Shallow water and suspended sediment:** the pipe model (Mei et al. 2007) handles lakes, rivers and sediment carried in the water.
@@ -325,6 +326,8 @@ zig build run -- --myr-per-iteration 1 --paused       # 1 Myr per iteration, sta
 zig build run -- --frames 300                         # smoke test: quit after 300 frames, log the run
 zig build run -- --capture out --capture-every 25     # save globe/net BMPs every 25 Myr
 zig build run -- --torus --chunks 4 --tile-size 256   # flat wrapping world of 4x4 chunks of 256^2 texels
+zig build run -- --erosion                            # hydrology + erosion with the tectonics, heightmap view
+zig build run -- --layer height                       # start on a layer: plates, crust, age, speed, height
 zig build run -- --rotation-test                      # icosphere topology check (rotating stripes)
 zig build run -Doptimize=ReleaseFast -- --bench 400   # GPU timings per kernel and per iteration, then exit
 zig build test                                        # pure-Zig unit tests (topology maths, plate generation)
@@ -340,9 +343,10 @@ Dependencies are pinned in `build.zig.zon` and fetched by `zig build`:
 | cimgui | `8c41f4d` (docking, generated against the same ImGui commit) | compiled from source |
 
 ### Controls
-Run controls (iterations, Run/Step/Restart, progress) sit above three tabs:
+Run controls (iterations, Run/Step/Restart, progress) sit above four tabs:
 - **World:** seed, topology (sphere or flat torus), tile/chunk size, chunks per side, and planet radius or world width. Changing topology or resolution rebuilds the world.
-- **Tectonics:** plate count, warp, continent level, speed scale, Myr per iteration, and the plate layers and overlays.
+- **Tectonics:** plate count, warp, continent level, speed scale, Myr per iteration, mountain building (collision, arc volcanism, belt spreading, max crust), and the layers (plates, crust, age, speed, height) and overlays.
+- **Hydrology:** terrain Off / With tectonics / Erosion only, reset from crust, erosion settings (steps per iteration, erodibility K, area exponent m, hillslope diffusion, rain, isostatic rebound, roughness) and the heightmap display (white-at height, land only, rivers and lakes). The Height layer shows the eroded terrain black (low) to white (high) whenever the terrain is on, and the crust's own elevation when it is off.
 - **View:** globe shape and tile edges, or (torus) chunk edges and map reset; Reset layout.
 
 On the torus, the main view is a map that wraps seamlessly: drag to pan, scroll to zoom. The bottom view shows the whole world with its chunk grid.

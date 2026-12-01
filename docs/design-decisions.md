@@ -138,8 +138,19 @@ this file records the choices made while building, and the reasons for them.
   `dot(p_warped, centre) + weight`, where `p_warped` is p displaced by fBm. The
   weights give a mix of large and small plates. Continental crust is fBm above
   `continent_level`, independent of plates, so continents can straddle them.
-- **State.** `plate` (u32 id) and `crust` (vec2: continental 0/1, age in Myr)
-  per texel, as a current copy and a keyframe copy, plus a boundary code.
+- **State.** `plate` (u32 id) and `crust` (vec4: continental 0/1, age in Myr,
+  thickness in km, terrain offset in m) per texel, as a current copy and a
+  keyframe copy, plus a boundary code.
+- **Elevation** follows from the crust (`relief.wgsl`): continents by Airy
+  isostasy (+500 m at 35 km, 0.15 km per extra km of crust), sea floor from
+  age (−2.6 km at the ridge, −0.345 km·√age to 120 Myr), plus the terrain
+  offset `crust.w`. Continents start 35 ± 6 km thick, oceans 7 km.
+- **Mountain building.** Where plates overlap, a share of each subducting
+  claimant's crust thickens the winner (`collision` for continental crust,
+  `arc` for oceanic), capped at `max_thickness`. The overlap only persists at
+  the keyframe, so each keyframe adds one band along the boundary; at each
+  keyframe `plates_relax` (8 ping-pong passes) diffuses thickness within each
+  plate, spreading the bands into a belt.
 - **Motion: exact rotation from a keyframe.** Each iteration, each texel asks
   every plate k where its material was at the keyframe (rotate by `-|ω_k| t`
   about k's pole) and whether k owned that point then (nearest texel). No
@@ -164,9 +175,59 @@ this file records the choices made while building, and the reasons for them.
   transform_ratio·|v_rel|` is transform, otherwise the sign gives divergent
   (> 0) or convergent (< 0). `classify` has a Zig mirror that is unit tested.
 - **Known limits (next steps):** Euler poles never change, so the most
-  buoyant plates slowly consume the others; no crust thickness or uplift yet;
+  buoyant plates slowly consume the others; thickening happens in steps at
+  keyframes;
   sea-floor age is banded at keyframe intervals (gap crust starts at age 0 at
   the keyframe); continental collisions do not yet stop or merge plates.
+
+## Terrain: hydrology and erosion (`src/sim/terrain.zig`, `src/shaders/terrain_*.wgsl`)
+
+Off by default; the Hydrology tab (or `--erosion`) turns it on, and the
+Height layer then shows it black (low) to white (high), with rivers and
+lakes in blue.
+
+- **Height = crust elevation + `crust.w` + `delta`.** `crust.w` is a terrain
+  offset carried by the plate move kernel exactly like crust age, so erosion
+  moves with the continents. It is sampled *bilinearly* at the departure
+  point: nearest sampling made it jump by a texel's relief as plates crept,
+  which on 20 km texels in mountains is hundreds of metres, and each jump
+  dug a pit. `delta` is erosion since the keyframe, fixed in space, and is
+  folded into `crust.w` (current and keyframe) at each keyframe
+  (`terrain_fold`). Erosion offsets fixed in space alone tore the terrain as
+  continents slid under them.
+- **Coupled step** (per tectonic iteration): plates move → fold if keyframe →
+  `terrain_compose` → `steps_per_iteration` erosion steps covering the same
+  time. "Erosion only" freezes the plates and runs just the erosion steps.
+- **Erosion step:** `terrain_erode`, then the hydrology is brought up to date
+  with the new height, so the display and next step see a consistent state
+  (filling before eroding showed every steep slope that had just eroded as a
+  "lake").
+  - **Depression filling** (Planchon–Darboux, Jacobi, 16 passes/step):
+    `water = max(h, min_j water_j + min_slope·d_j)`. Land starts "unknown"
+    (1e9) at reset and fills from the sea inward. A pit that must *rise*
+    (uplift raised its rim) is reset to unknown and refilled from its outlet;
+    rising one ε per pass took thousands of passes behind a new belt.
+  - **Routing:** D8 steepest descent on the water surface (no cycles).
+  - **Accumulation:** Jacobi scatter with integer atomics (fixed point, 64 per
+    texel of rain), 8 passes/step, persisting between steps. Exact and
+    order-independent, so deterministic.
+  - **Erosion:** stream power `dh/dt = −K·A^m·S` (n = 1), implicit against the
+    receiver's water surface: `h' = (h + F·base)/(1 + F)`, stable for any
+    step and never below base level; lakes do not erode. Then linear
+    hillslope diffusion (clamped stable). The whole change is scaled by
+    `1 − rebound` (isostasy). Scaling only the lowering made diffusion add
+    mass every step: heights reached 48 km.
+- **Defaults** (K 5e-8, m 0.5, κ 50 m²/yr, rebound 0.75, 2 steps of 250 kyr
+  per 0.5 Myr iteration) keep orogens for tens of Myr. K 2e-7 flattened the
+  continents within ~20 Myr into plains with parallel D8 rivers.
+- **Cost** (M1 Pro): ~1.2 ms per erosion step on the default torus
+  (4 × 4 × 256²), ~4.6 ms on the sphere (10 × 512²). Coupled at 2 steps per
+  iteration: 6 ms/iteration torus, 15 ms sphere.
+- **Known limits:** uniform rain; no sediment transport or deposition (eroded
+  rock vanishes, the sea floor never fills); `delta` smears by up to the
+  keyframe distance (~6 texels) before it is folded; D8 routing.
+  `--bench N --erosion --dump FILE` writes `FILE.height/.water/.flow/.crust`
+  for offline checks.
 
 ## Performance (`--bench N`, `--dump FILE`)
 
@@ -212,9 +273,11 @@ Both changes are exact (identical plate ids to the original code):
    camera.
 2. **Milestone 1 (current):** Voronoi tectonic plates with drift, and
    divergent, convergent and transform boundaries.
-3. Two-tier climate: pressure systems, moisture advection, orographic
-   precipitation, Coriolis.
-4. Erosion concentrated where precipitation meets relief, plus glaciers and
+3. **Hydrology and fluvial erosion (first pass, done):** depression filling,
+   flow routing and accumulation, stream power and hillslope diffusion,
+   coupled to tectonic uplift. Uniform rain for now.
+4. Two-tier climate: pressure systems, moisture advection, orographic
+   precipitation, Coriolis; then rain-driven erosion, sediment, glaciers and
    snow.
 
 ## Status / where things are

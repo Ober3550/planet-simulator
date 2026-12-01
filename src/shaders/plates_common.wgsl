@@ -5,8 +5,8 @@
 struct PlateParams {
     plate_count: u32,
     seed: u32,
-    layer: u32,           // display layer: 0 plates, 1 crust, 2 crust age, 3 speed
-    flags: u32,           // display overlays: bit 0 boundaries, bit 1 velocity arrows
+    layer: u32,           // display layer: 0 plates, 1 crust, 2 crust age, 3 speed, 4 height
+    flags: u32,           // display: bit 0 boundaries, bit 1 velocity arrows, bit 2 height land only
     warp: f32,            // domain-warp strength for the initial Voronoi partition
     warp_frequency: f32,
     continent_level: f32, // noise threshold above which crust starts continental
@@ -15,7 +15,19 @@ struct PlateParams {
     boundary_width: f32,  // texels either side of a plate edge marked as boundary
     km_per_unit: f32,     // world unit in km (planet radius, or torus width)
     reach_radius: f32,    // world units a plate can move between keyframes (+ margin)
+    collision: f32,       // fraction of a subducting continent's crust added to the overriding plate
+    arc: f32,             // fraction of a subducting ocean's crust added as arc volcanism
+    relax: f32,           // thickness relaxation rate per pass (plates_relax.wgsl)
+    grey_range: f32,      // height layer: metres mapped to full white
+    max_thickness: f32,   // km; crust thicker than this spreads out instead
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
 }
+
+// Crust attributes, per texel: x continental (0/1), y age (Myr),
+// z thickness (km), w terrain offset (m; erosion, written by the terrain
+// kernels). Elevation follows from them (relief.wgsl).
 
 // Plate culling works on blocks of block_texels² texels (see plates_reach.wgsl).
 const block_texels = 16;

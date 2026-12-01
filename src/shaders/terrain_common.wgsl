@@ -1,0 +1,78 @@
+// Shared declarations for the terrain (hydrology and erosion) kernels.
+// Topology-independent: append after a topology, noise.wgsl and relief.wgsl.
+// Layout must match `Params` in src/sim/terrain.zig.
+//
+// Fields, one per texel (halos unused except by the display):
+//   height   the surface, metres: crust elevation + the offset the crust
+//            carries (crust.w) + `delta`
+//   delta    erosion since the last plate keyframe, fixed in space; folded
+//            into crust.w at each keyframe so it then moves with the plates
+//   water    water surface: the height with depressions filled to their spill
+//            point (Planchon & Darboux 2001). water > height means a lake;
+//            `unknown_water` means not drained yet (just reset).
+//   receiver direction (0..7) of the steepest descent on the water surface,
+//            or no_receiver (sea, or a pit that is not filled yet)
+//   flow     discharge in fixed point: `flow_scale` units per texel of rain
+
+struct TerrainParams {
+    dt_years: f32,       // time per erosion iteration
+    k_erosion: f32,      // stream-power K (m^(1−2m)/yr)
+    m: f32,              // drainage-area exponent (n = 1)
+    kappa: f32,          // hillslope diffusivity (m²/yr)
+    rain: f32,           // runoff per texel, 0..1 (uniform for now)
+    flow_scale: f32,     // fixed-point units of flow per texel of runoff
+    texel_area: f32,     // mean texel area (m²)
+    km_per_unit: f32,    // world unit in km
+    min_slope: f32,      // gradient imposed across filled depressions so they drain
+    grey_range: f32,     // height layer: metres mapped to full white
+    flags: u32,          // display: bit 0 land only, bit 1 rivers and lakes
+    river_texels: f32,   // rivers overlay: drainage (in texels) where a river starts
+    seed: u32,
+    rebound: f32,        // isostatic rebound: share of eroded thickness the crust floats back up
+    roughness: f32,      // metres of fine-scale relief added at reset
+    _pad: f32,
+}
+
+@group(0) @binding(1) var<uniform> params: TerrainParams;
+
+const no_receiver = 8u;
+const unknown_water = 1e9;
+const lake_depth_m = 5.0;
+
+// 8-neighbourhood in tile coordinates.
+const offsets = array<vec2i, 8>(
+    vec2i(1, 0), vec2i(1, 1), vec2i(0, 1), vec2i(-1, 1),
+    vec2i(-1, 0), vec2i(-1, -1), vec2i(0, -1), vec2i(1, -1),
+);
+
+fn texel_st(xy: vec2i) -> vec2f {
+    return (vec2f(xy) + 0.5) / f32(grid_n());
+}
+
+fn nearest_index(tc: TileCoord) -> u32 {
+    let n = grid_n();
+    let xy = clamp(vec2i(floor(tc.st * f32(n))), vec2i(0), vec2i(n - 1));
+    return field_index(tc.tile, xy);
+}
+
+// Index of the neighbour of (tile, xy) at offset o. Inside the tile it is a
+// direct lookup; across a tile edge the point is extrapolated into the
+// neighbouring tile and mapped back, so seams need no special tables.
+fn neighbour(tile: u32, xy: vec2i, o: vec2i) -> u32 {
+    let q = xy + o;
+    let n = grid_n();
+    if (all(q >= vec2i(0)) && all(q < vec2i(n))) {
+        return field_index(tile, q);
+    }
+    return nearest_index(topo_inverse(topo_forward(tile, texel_st(q))));
+}
+
+// Distance in metres to the neighbour at offset o, from the local frame.
+fn neighbour_distance(f: Frame, o: vec2i) -> f32 {
+    let d = (f.e_s * f32(o.x) + f.e_t * f32(o.y)) / f32(grid_n());
+    return length(d) * params.km_per_unit * 1000.0;
+}
+
+fn is_sea(h: f32) -> bool {
+    return h <= sea_level_m;
+}

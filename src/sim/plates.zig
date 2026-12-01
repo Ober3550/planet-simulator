@@ -42,12 +42,18 @@ const anchor_texels = 6.0;
 /// drawn in degrees/Myr at Earth's radius, then converted to each world.
 const km_per_degree = 6371.0 * std.math.pi / 180.0;
 
-fn shaderPrelude(comptime kind: Kind) []const u8 {
+/// The topology implementation plus the shared noise and relief functions:
+/// the start of every simulation kernel's source.
+pub fn topologyPrelude(comptime kind: Kind) []const u8 {
     const topology = switch (kind) {
         .sphere => @embedFile("../shaders/icosphere.wgsl") ++ @embedFile("../shaders/sphere_topology.wgsl"),
         .torus => @embedFile("../shaders/flat_topology.wgsl"),
     };
-    return topology ++ @embedFile("../shaders/noise.wgsl") ++ @embedFile("../shaders/plates_common.wgsl");
+    return topology ++ @embedFile("../shaders/noise.wgsl") ++ @embedFile("../shaders/relief.wgsl");
+}
+
+fn shaderPrelude(comptime kind: Kind) []const u8 {
+    return topologyPrelude(kind) ++ @embedFile("../shaders/plates_common.wgsl");
 }
 
 fn shader(kind: Kind, comptime file: []const u8) []const u8 {
@@ -73,9 +79,18 @@ pub const Config = struct {
     speed_scale: f32 = 1.0,
     /// Simulated time per iteration.
     myr_per_iteration: f32 = 0.5,
+    /// Crust thickening where plates converge (see plates_move.wgsl): the
+    /// share of a subducting continent's / ocean's crust added to the
+    /// overriding plate, per keyframe.
+    collision: f32 = 0.3,
+    arc: f32 = 0.15,
+    /// Crust thicker than this (km) is capped; about Tibet's.
+    max_thickness: f32 = 70,
+    /// How fast thickened crust spreads into a mountain belt (plates_relax.wgsl).
+    relax: f32 = 0.2,
 };
 
-pub const Layer = enum(u32) { plates = 0, crust = 1, age = 2, speed = 3 };
+pub const Layer = enum(u32) { plates = 0, crust = 1, age = 2, speed = 3, height = 4 };
 
 pub const Boundary = enum(u32) { none = 0, divergent = 1, convergent = 2, transform = 3 };
 
@@ -105,19 +120,39 @@ pub const Params = extern struct {
     boundary_width: f32 = 1.5,
     km_per_unit: f32 = 6371,
     reach_radius: f32 = 0,
+    collision: f32 = 0,
+    arc: f32 = 0,
+    relax: f32 = 0,
+    grey_range: f32 = 6000,
+    max_thickness: f32 = 70,
+    _pad: [3]f32 = .{ 0, 0, 0 },
 };
+
+comptime {
+    std.debug.assert(@sizeOf(Params) == 80);
+}
+
+/// Thickness-relaxation passes per keyframe (even: the result ends in cur_crust).
+const relax_passes = 8;
 
 /// Culling block size (texels per side); tile sizes must be multiples of it.
 const block_texels = 16;
 
 pub const flag_boundaries: u32 = 1;
 pub const flag_arrows: u32 = 2;
+pub const flag_land_only: u32 = 4;
 
 /// Display options; they never affect the simulation.
 pub const DisplayOptions = struct {
     layer: Layer = .plates,
     boundaries: bool = true,
     arrows: bool = true,
+    /// Height layer: metres shown as full white, and whether the sea is all
+    /// black (land-only grey scale) or part of the ramp.
+    grey_range: f32 = 6000,
+    land_only: bool = false,
+    /// Height layer with the terrain sim on: rivers and lakes in blue.
+    rivers: bool = true,
 };
 
 // ── Generation (CPU, deterministic) ─────────────────────────────────────────
@@ -266,6 +301,9 @@ pub const Plates = struct {
     boundary_pipeline: c.WGPUComputePipeline,
     display_pipeline: c.WGPUComputePipeline,
     fill_pipeline: c.WGPUComputePipeline,
+    relax_pipeline: c.WGPUComputePipeline,
+    /// relax_groups[0] reads cur_crust and writes key_crust; [1] the reverse.
+    relax_groups: [2]c.WGPUBindGroup,
     presence_pipeline: c.WGPUComputePipeline,
     reach_pipeline: c.WGPUComputePipeline,
     presence_group: c.WGPUBindGroup,
@@ -299,9 +337,9 @@ pub const Plates = struct {
             .params_buffer = gpu.buffer("plate params", c.WGPUBufferUsage_Uniform | c.WGPUBufferUsage_CopyDst, @sizeOf(Params)),
             .plates_buffer = gpu.buffer("plate table", c.WGPUBufferUsage_Storage | c.WGPUBufferUsage_CopyDst, @sizeOf([max_plates]PlateGpu)),
             .key_plate = gpu.buffer("key plate", storage, texels * 4),
-            .key_crust = gpu.buffer("key crust", storage, texels * 8),
+            .key_crust = gpu.buffer("key crust", storage, texels * 16),
             .cur_plate = gpu.buffer("plate", storage, texels * 4),
-            .cur_crust = gpu.buffer("crust", storage, texels * 8),
+            .cur_crust = gpu.buffer("crust", storage, texels * 16),
             .boundary = gpu.buffer("boundary", storage, texels * 4),
             .presence = gpu.buffer("plate presence", storage, blocks * 8),
             .reach = gpu.buffer("plate reach", storage, blocks * 8),
@@ -315,6 +353,8 @@ pub const Plates = struct {
             .boundary_pipeline = gpu.computePipeline("plates boundary", shader(grid.kind, "plates_boundary.wgsl")),
             .display_pipeline = gpu.computePipeline("plates display", shader(grid.kind, "plates_display.wgsl")),
             .fill_pipeline = gpu.computePipeline("plates fill", shader(grid.kind, "plates_fill.wgsl")),
+            .relax_pipeline = gpu.computePipeline("plates relax", shader(grid.kind, "plates_relax.wgsl")),
+            .relax_groups = undefined,
             .init_group = undefined,
             .move_group = undefined,
             .boundary_group = undefined,
@@ -329,7 +369,7 @@ pub const Plates = struct {
         const common = [_]Gpu.Binding{ .{ .buffer = self.topology }, .{ .buffer = self.params_buffer }, .{ .buffer = self.plates_buffer } };
         self.init_group = makeGroup(gpu, self.init_pipeline, &(common ++ [_]Gpu.Binding{ .{ .buffer = self.key_plate }, .{ .buffer = self.key_crust } }));
         self.move_group = makeGroup(gpu, self.move_pipeline, &(common ++ [_]Gpu.Binding{
-            .{ .buffer = self.key_plate },  .{ .buffer = self.key_crust },  .{ .buffer = self.cur_plate }, .{ .buffer = self.cur_crust },
+            .{ .buffer = self.key_plate }, .{ .buffer = self.key_crust }, .{ .buffer = self.cur_plate }, .{ .buffer = self.cur_crust },
             .{ .buffer = self.reach },
         }));
         self.presence_group = makeGroup(gpu, self.presence_pipeline, &.{ .{ .buffer = self.topology }, .none, .none, .{ .buffer = self.key_plate }, .{ .buffer = self.presence } });
@@ -343,6 +383,11 @@ pub const Plates = struct {
             makeGroup(gpu, self.fill_pipeline, &.{ .{ .buffer = self.topology }, .none, .none, .{ .buffer = self.cur_plate }, .{ .buffer = self.key_plate } }),
             makeGroup(gpu, self.fill_pipeline, &.{ .{ .buffer = self.topology }, .none, .none, .{ .buffer = self.key_plate }, .{ .buffer = self.cur_plate } }),
         };
+        const relax_common = [_]Gpu.Binding{ .{ .buffer = self.topology }, .{ .buffer = self.params_buffer }, .none, .{ .buffer = self.cur_plate } };
+        self.relax_groups = .{
+            makeGroup(gpu, self.relax_pipeline, &(relax_common ++ [_]Gpu.Binding{ .{ .buffer = self.cur_crust }, .{ .buffer = self.key_crust } })),
+            makeGroup(gpu, self.relax_pipeline, &(relax_common ++ [_]Gpu.Binding{ .{ .buffer = self.key_crust }, .{ .buffer = self.cur_crust } })),
+        };
 
         self.regenerate(gpu, config);
         return self;
@@ -355,8 +400,8 @@ pub const Plates = struct {
     }
 
     pub fn deinit(self: *Plates) void {
-        for ([_]c.WGPUBindGroup{ self.presence_group, self.reach_group }) |g| c.wgpuBindGroupRelease(g);
-        for ([_]c.WGPUComputePipeline{ self.presence_pipeline, self.reach_pipeline }) |p| c.wgpuComputePipelineRelease(p);
+        for ([_]c.WGPUBindGroup{ self.presence_group, self.reach_group, self.relax_groups[0], self.relax_groups[1] }) |g| c.wgpuBindGroupRelease(g);
+        for ([_]c.WGPUComputePipeline{ self.presence_pipeline, self.reach_pipeline, self.relax_pipeline }) |p| c.wgpuComputePipelineRelease(p);
         for ([_]c.WGPUBuffer{ self.presence, self.reach }) |b| c.wgpuBufferRelease(b);
         for ([_]c.WGPUBindGroup{ self.init_group, self.move_group, self.boundary_group, self.display_group, self.fill_groups[0], self.fill_groups[1] }) |g| c.wgpuBindGroupRelease(g);
         for ([_]c.WGPUComputePipeline{ self.init_pipeline, self.move_pipeline, self.boundary_pipeline, self.display_pipeline, self.fill_pipeline }) |p| c.wgpuComputePipelineRelease(p);
@@ -390,8 +435,13 @@ pub const Plates = struct {
             .warp_frequency = self.config.warp_frequency,
             .continent_level = self.config.continent_level,
             .km_per_unit = @floatCast(kmPerUnit(self.grid.kind, self.config)),
+            .collision = self.config.collision,
+            .arc = self.config.arc,
+            .relax = self.config.relax,
+            .max_thickness = self.config.max_thickness,
             .layer = self.params.layer,
             .flags = self.params.flags,
+            .grey_range = self.params.grey_range,
         };
         self.iteration = 0;
         self.t_anchor = 0;
@@ -484,6 +534,8 @@ pub const Plates = struct {
                 // Close the rifts. An even number of ping-pong passes leaves the
                 // result in cur_plate.
                 for (0..self.fillPasses()) |i| gpu_mod.dispatchTiles(pass, self.fill_pipeline, self.fill_groups[i % 2], self.grid.n, self.grid.tileCount());
+                // Spread the thickening into mountain belts (ping-pong, ends in cur_crust).
+                for (0..relax_passes) |i| gpu_mod.dispatchTiles(pass, self.relax_pipeline, self.relax_groups[i % 2], self.grid.n, self.grid.tileCount());
             }
             c.wgpuComputePassEncoderEnd(pass);
             c.wgpuComputePassEncoderRelease(pass);
@@ -517,8 +569,10 @@ pub const Plates = struct {
 
     /// Records the display pass for the current state.
     pub fn recordDisplay(self: *Plates, gpu: *Gpu, encoder: c.WGPUCommandEncoder, options: DisplayOptions) void {
-        self.params.layer = @intFromEnum(options.layer);
-        self.params.flags = (if (options.boundaries) flag_boundaries else 0) | (if (options.arrows) flag_arrows else 0);
+        self.params.layer = @backingInt(options.layer);
+        self.params.flags = (if (options.boundaries) flag_boundaries else 0) | (if (options.arrows) flag_arrows else 0) |
+            (if (options.land_only) flag_land_only else 0);
+        self.params.grey_range = options.grey_range;
         self.params.t_anchor = @floatCast(self.t_anchor);
         c.wgpuQueueWriteBuffer(gpu.queue, self.params_buffer, 0, &self.params, @sizeOf(Params));
 
