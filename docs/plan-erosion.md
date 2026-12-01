@@ -62,7 +62,7 @@ band, without continents flattening within 50 Myr.
 that keeps belts alive. E2–E5 add the missing processes rather than forcing
 K.
 
-**Done (resolution-aware K, decay test; K not re-tuned).**
+**Done (resolution-aware K, decay test, fill fix, K = 1.5e-7).**
 - K is set at a reference texel size (27.9 km) and scaled by
   (texel / 27.9 km)^−0.45. The exponent was measured, not assumed: at a
   fixed K, 100 Myr runs at 56, 28 and 14 km texels denuded 99, 52 and
@@ -90,18 +90,41 @@ K.
 
   Earth: ~50 mm/kyr; largest basins 3–6.6 M km² at 0.25° (priority-flood
   of ETOPO1), 43% of land in basins ≥ 1 M km².
-- **Why K stays at 5e-8:** at the K that gives Earth's denudation (4e-7),
-  the drainage breaks into short coastal rivers: the largest basin falls
-  to 0.34 M km² and the river texels (≥ 100 texels of drainage) to a sixth.
-  Turning off flexure (`flexure_km=0`) at the same K restores them (largest
-  basin 0.52 M km², river texels 1.6%); turning off diffusion, roughness or
-  lake evaporation does not. So erosion with flexural rebound is
-  fragmenting the drainage, likely by lifting the land around river
-  mouths, which sit at base level, as the catchment above them unloads.
-  That needs fixing before K can be raised.
-- Even with no erosion our largest basins (1.4 M km²) are a quarter of
-  Earth's: domed continents (thinned towards their margins) drain
-  radially. Earth's interiors sag and their margins and belts stand up.
+- **The fill was cutting rivers short.** Our terrain, routed in Python
+  with the same priority flood as Earth, holds Earth-sized basins (largest
+  7.0 M km² on the torus vs Earth's 6.6), but the GPU's discharge never
+  exceeded 0.5 M km². 1–3% of land texels were pits in the filled water
+  surface, each the end of a river (one every ~36 texels at K = 4e-7). A
+  depression that must *rise* (erosion deepened a pit, deposition or uplift
+  raised an outlet) climbs only ε per pass under the fill equation, and
+  the "unknown" reset meant to speed this up did not converge: it climbed
+  every river draining into the pit, or refilled part of a lake from the
+  rest of it, still too low. Faster erosion made more pits, which is why
+  higher K seemed to fragment the drainage.
+- **Fix:** the fill starts from "unknown" every step and lowers from above
+  (terrain_fill.wgsl), with enough passes to drain 3000 km inland
+  (`fill_reach_km`; 108 passes at 28 km). Texels the passes have not fully
+  lowered still drain; they only stand a little high. No pits remain at any
+  K. ε uses the mean texel size, so the pass needs no per-texel frame.
+  Cost: 21 → 34 ms per iteration on the default sphere (torus 11.5 ms).
+- K sweep again, with the fill fixed (sphere seed 1 / torus, 100 Myr):
+
+  | K | denudation mm/kyr | inland relief p50 | largest basin | river texels % | lakes % of land |
+  |---|---:|---:|---:|---:|---:|
+  | 5e-8 | 7 / 10 | 315 / 564 m | 8.3 / 11.5 M km² | 3.9 / 3.1 | 5.4 / 9.0 |
+  | 1.5e-7 | 24 / 34 | 365 / 618 m | 3.7 / 4.8 M km² | 3.6 / 3.1 | 4.1 / 6.6 |
+  | 4e-7 | 72 / 98 | 442 / 710 m | 1.0 / 1.6 M km² | 2.1 / 1.9 | 4.7 / 5.3 |
+
+  Earth: ~50 mm/kyr; relief 333 m; largest basins 3–6.6 M km².
+- **K is now 1.5e-7:** Earth's relief and basin sizes, at half its
+  denudation. Higher K still shrinks the basins, more gently than before;
+  turning off flexure counters it (at K = 4e-7, before the fill fix), so
+  erosion with flexural rebound reorganises the drainage, likely by
+  lifting river mouths, which sit at base level, as the catchment above
+  them unloads. Worth a look before raising K further.
+- Our continents are not domes: elevation rises over the first ~300 km
+  inland and then falls towards the interior, while Earth's keeps rising.
+  Landmass sizes and distances to the coast match Earth's.
 
 ### E2. Sediment transport and deposition
 
