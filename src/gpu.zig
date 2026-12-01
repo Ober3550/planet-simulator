@@ -94,6 +94,93 @@ pub const Gpu = struct {
         return null;
     }
 
+    pub fn buffer(self: *Gpu, label: []const u8, usage: c.WGPUBufferUsage, size: u64) c.WGPUBuffer {
+        return c.wgpuDeviceCreateBuffer(self.device, &std.mem.zeroInit(c.WGPUBufferDescriptor, .{
+            .label = sv(label),
+            .usage = usage,
+            .size = size,
+        }));
+    }
+
+    pub fn texture2d(self: *Gpu, label: []const u8, width: u32, height: u32, format: c.WGPUTextureFormat, usage: c.WGPUTextureUsage) c.WGPUTexture {
+        return c.wgpuDeviceCreateTexture(self.device, &std.mem.zeroInit(c.WGPUTextureDescriptor, .{
+            .label = sv(label),
+            .usage = usage,
+            .dimension = c.WGPUTextureDimension_2D,
+            .size = c.WGPUExtent3D{ .width = width, .height = height, .depthOrArrayLayers = 1 },
+            .format = format,
+            .mipLevelCount = 1,
+            .sampleCount = 1,
+        }));
+    }
+
+    /// Compute pipeline with an automatic layout (only bindings the entry point uses).
+    pub fn computePipeline(self: *Gpu, label: []const u8, wgsl: []const u8) c.WGPUComputePipeline {
+        const module = self.shaderModule(label, wgsl);
+        defer c.wgpuShaderModuleRelease(module);
+        return c.wgpuDeviceCreateComputePipeline(self.device, &std.mem.zeroInit(c.WGPUComputePipelineDescriptor, .{
+            .label = sv(label),
+            .compute = std.mem.zeroInit(c.WGPUComputeState, .{ .module = module, .entryPoint = sv("main") }),
+        }));
+    }
+
+    /// Render pipeline (entry points `vs`/`fs`) with an automatic layout, drawing
+    /// opaque triangles into a single colour target.
+    pub fn renderPipeline(
+        self: *Gpu,
+        label: []const u8,
+        wgsl: []const u8,
+        vertex_buffers: []const c.WGPUVertexBufferLayout,
+        format: c.WGPUTextureFormat,
+    ) c.WGPURenderPipeline {
+        const module = self.shaderModule(label, wgsl);
+        defer c.wgpuShaderModuleRelease(module);
+        const target = std.mem.zeroInit(c.WGPUColorTargetState, .{ .format = format, .writeMask = c.WGPUColorWriteMask_All });
+        const fragment = std.mem.zeroInit(c.WGPUFragmentState, .{
+            .module = module,
+            .entryPoint = sv("fs"),
+            .targetCount = 1,
+            .targets = &target,
+        });
+        return c.wgpuDeviceCreateRenderPipeline(self.device, &std.mem.zeroInit(c.WGPURenderPipelineDescriptor, .{
+            .label = sv(label),
+            .vertex = std.mem.zeroInit(c.WGPUVertexState, .{
+                .module = module,
+                .entryPoint = sv("vs"),
+                .bufferCount = vertex_buffers.len,
+                .buffers = vertex_buffers.ptr,
+            }),
+            .primitive = std.mem.zeroInit(c.WGPUPrimitiveState, .{ .topology = c.WGPUPrimitiveTopology_TriangleList }),
+            .multisample = std.mem.zeroInit(c.WGPUMultisampleState, .{ .count = 1, .mask = 0xFFFF_FFFF }),
+            .fragment = &fragment,
+        }));
+    }
+
+    pub const Binding = union(enum) {
+        buffer: c.WGPUBuffer,
+        texture: c.WGPUTextureView,
+    };
+
+    /// Bind group 0 for `layout`; entry i goes to binding i.
+    pub fn bindGroup(self: *Gpu, layout: c.WGPUBindGroupLayout, bindings: []const Binding) c.WGPUBindGroup {
+        var entries: [8]c.WGPUBindGroupEntry = undefined;
+        for (bindings, 0..) |b, i| {
+            entries[i] = switch (b) {
+                .buffer => |buf| std.mem.zeroInit(c.WGPUBindGroupEntry, .{
+                    .binding = @as(u32, @intCast(i)),
+                    .buffer = buf,
+                    .size = c.wgpuBufferGetSize(buf),
+                }),
+                .texture => |view| std.mem.zeroInit(c.WGPUBindGroupEntry, .{ .binding = @as(u32, @intCast(i)), .textureView = view }),
+            };
+        }
+        return c.wgpuDeviceCreateBindGroup(self.device, &std.mem.zeroInit(c.WGPUBindGroupDescriptor, .{
+            .layout = layout,
+            .entryCount = bindings.len,
+            .entries = &entries,
+        }));
+    }
+
     pub fn shaderModule(self: *Gpu, label: []const u8, wgsl: []const u8) c.WGPUShaderModule {
         var source = std.mem.zeroInit(c.WGPUShaderSourceWGSL, .{
             .chain = .{ .next = null, .sType = c.WGPUSType_ShaderSourceWGSL },

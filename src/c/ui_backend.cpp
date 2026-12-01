@@ -56,3 +56,8 @@ extern "C" void ui_backend_shutdown(void) {
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();
 }
+
+extern "C" UiMouse ui_backend_mouse(void) {
+    const ImGuiIO& io = ImGui::GetIO();
+    return UiMouse{io.MouseDelta.x, io.MouseDelta.y, io.MouseWheel};
+}

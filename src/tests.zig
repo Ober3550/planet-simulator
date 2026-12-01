@@ -2,4 +2,5 @@
 
 test {
     _ = @import("topology/icosahedron.zig");
+    _ = @import("topology/icosphere.zig");
 }

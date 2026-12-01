@@ -15,10 +15,10 @@ pub const tile_count = 10;
 
 pub const north: u8 = 0;
 pub const south: u8 = 11;
-fn upper(i: usize) u8 {
+pub fn upper(i: usize) u8 {
     return @intCast(1 + i % 5);
 }
-fn lower(i: usize) u8 {
+pub fn lower(i: usize) u8 {
     return @intCast(6 + i % 5);
 }
 

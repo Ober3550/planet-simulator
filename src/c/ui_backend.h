@@ -27,6 +27,15 @@ void ui_backend_render(WGPURenderPassEncoder pass);
 
 void ui_backend_shutdown(void);
 
+// This frame's mouse movement and wheel. ImGuiIO itself does not survive Zig's
+// C translation (it holds a pointer to an opaque type), so it is read here.
+typedef struct UiMouse {
+    float dx;
+    float dy;
+    float wheel;
+} UiMouse;
+UiMouse ui_backend_mouse(void);
+
 #ifdef __cplusplus
 }
 #endif
