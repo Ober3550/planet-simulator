@@ -308,14 +308,32 @@ planet-simulator/
 └─ README.md
 ```
 
-## Building (planned)
+## Building
 
-Requires Zig 0.16+.
+Requires **Zig 0.17.1**. Only **macOS on Apple Silicon** is wired up so far. Other platforms need their wgpu-native release added to `build.zig.zon` and their GLFW sources added in `build.zig`.
 
 ```sh
-zig build run      # launch the app
-zig build test     # topology math + CPU reference kernels
+zig build run                          # launch the app
+zig build run -- --run                 # start stepping immediately
+zig build run -- --run --frames 300    # smoke test: quit after 300 frames, log step count
+zig build test                         # pure-Zig unit tests (topology math)
 ```
+
+Dependencies are pinned in `build.zig.zon` and fetched by `zig build`:
+
+| Dependency | Version | Built as |
+|---|---|---|
+| wgpu-native | v29.0.1.1 (prebuilt static lib) | linked |
+| GLFW | 3.5.1 | compiled from source (Cocoa) |
+| Dear ImGui | docking @ `6d32174` (1.93) | compiled from source, with GLFW and WebGPU backends |
+| cimgui | `2a6a93f` (generated against the same ImGui commit) | compiled from source |
+
+The app currently runs a **placeholder kernel**, Gray-Scott reaction–diffusion. It exercises the same machinery the real stages will use:
+- float32 state in GPU textures, stepped by ping-pong compute dispatches;
+- several steps per frame, with live parameters;
+- a display texture drawn directly in the ImGui viewport.
+
+Voronoi plates (Milestone 1) replace it next.
 
 ---
 
