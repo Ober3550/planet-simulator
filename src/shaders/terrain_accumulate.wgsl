@@ -1,5 +1,8 @@
 // One Jacobi pass of flow accumulation:
-//   flow'(i) = runoff(i) + Σ flow(j) over the texels j that drain into i.
+//   flow'(i) = runoff(i) + Σ share of flow(j) over the texels j that drain
+//   into i, shared by the routing weights (terrain_route.wgsl). Integer
+//   shares round down; the remainder goes to the steepest receiver, so no
+//   flow is lost.
 // Scattered with integer atomics, so the sum is exact and order-independent
 // (deterministic). Flow persists between iterations, so a few passes per
 // iteration converge as the river network settles. `dst` must be cleared.
@@ -21,8 +24,25 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         return;
     }
     atomicAdd(&dst[i], u32(params.rain * params.flow_scale));
-    let r = receiver[i];
-    if (r != no_receiver) {
-        atomicAdd(&dst[neighbour(id.z, xy, offsets[r])], src[i]);
+    let packed = receiver[i];
+    let r = packed & receiver_mask;
+    if (r == no_receiver) {
+        return;
     }
+    var total = 0u;
+    for (var d = 0u; d < 8u; d++) {
+        total += (packed >> (8u + 3u * d)) & 7u;
+    }
+    let q = src[i];
+    var given = 0u;
+    for (var d = 0u; d < 8u; d++) {
+        let wt = (packed >> (8u + 3u * d)) & 7u;
+        if (wt > 0u && d != r) {
+            // q < 2^29 (see flow_scale), so q × 7 fits.
+            let share = q * wt / total;
+            atomicAdd(&dst[neighbour(id.z, xy, offsets[d])], share);
+            given += share;
+        }
+    }
+    atomicAdd(&dst[neighbour(id.z, xy, offsets[r])], q - given);
 }

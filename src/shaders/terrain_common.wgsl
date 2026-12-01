@@ -16,8 +16,11 @@
 //   water    water surface: the height with depressions filled to their spill
 //            point (Planchon & Darboux 2001). water > height means a lake;
 //            `unknown_water` means not drained yet (just reset).
-//   receiver direction (0..7) of the steepest descent on the water surface,
-//            or no_receiver (sea, or a pit that is not filled yet)
+//   receiver bits 0–3: direction (0..7) of the steepest descent on the water
+//            surface, or no_receiver (sea, or a pit that is not filled
+//            yet); erosion cuts towards it. Bits 8–31: 3-bit weights for
+//            each of the 8 directions, how discharge is shared (see
+//            terrain_route.wgsl).
 //   flow     discharge in fixed point: `flow_scale` units per texel of rain
 
 struct TerrainParams {
@@ -42,6 +45,7 @@ struct TerrainParams {
 @group(0) @binding(1) var<uniform> params: TerrainParams;
 
 const no_receiver = 8u;
+const receiver_mask = 15u;
 const unknown_water = 1e9;
 const lake_depth_m = 5.0;
 

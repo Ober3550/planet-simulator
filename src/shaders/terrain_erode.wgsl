@@ -34,7 +34,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let f = topo_frame(id.z, texel_st(xy));
 
     var h_new = h;
-    let r = receiver[i];
+    let r = receiver[i] & receiver_mask;
     if (r != no_receiver && water[i] < h + lake_depth_m) {
         let j = neighbour(id.z, xy, offsets[r]);
         let base = max(water[j], sea_level_m);

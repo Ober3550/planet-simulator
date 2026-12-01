@@ -159,11 +159,16 @@ pub const Gpu = struct {
 
     /// Compute pipeline with an automatic layout (only bindings the entry point uses).
     pub fn computePipeline(self: *Gpu, label: []const u8, wgsl: []const u8) c.WGPUComputePipeline {
+        return self.computePipelineEntry(label, wgsl, "main");
+    }
+
+    /// Compute pipeline for a named entry point, with an automatic layout.
+    pub fn computePipelineEntry(self: *Gpu, label: []const u8, wgsl: []const u8, entry: []const u8) c.WGPUComputePipeline {
         const module = self.shaderModule(label, wgsl);
         defer c.wgpuShaderModuleRelease(module);
         return c.wgpuDeviceCreateComputePipeline(self.device, &std.mem.zeroInit(c.WGPUComputePipelineDescriptor, .{
             .label = sv(label),
-            .compute = std.mem.zeroInit(c.WGPUComputeState, .{ .module = module, .entryPoint = sv("main") }),
+            .compute = std.mem.zeroInit(c.WGPUComputeState, .{ .module = module, .entryPoint = sv(entry) }),
         }));
     }
 

@@ -189,6 +189,27 @@ mean denudation. Cratons stay as low, slowly eroding shields.
 **Expected:** rivers that meander across plains instead of ruling straight
 lines, and a land slope distribution closer to Earth's at the low end.
 
+**Routing done** (terrain_route.wgsl): discharge is shared among all
+downhill neighbours by slope^p, with p rising from 1.1 on unchannelled
+ground to 8 at ~`river_texels` of drainage (flow-dependent MFD); erosion
+still cuts towards the steepest neighbour. Weights are packed as 3 bits per
+direction beside the D8 receiver. Its measured effect is small: after T5's
+inherited structure, few plains are smooth enough to rule parallel lines
+(river texels with a parallel river two texels away: 81% before T5, 70%
+after, 71% with MFD; all Earth measures within ±10 m). Sub-grid relief is
+still to do.
+
+**Striped lakes, a depression-filling bug.** The solid-blue stripes on some
+plains were not rivers: they were lakes whose water surface alternated
+texel by texel between a level and "unknown" (1.5–2.3% of land never
+drained). One fill pass both reset rising lakes to unknown and refilled
+unknown texels, so a texel refilled from a neighbour that was about to be
+reset, and the fronts locked into stripes. Now 8 reset passes run before
+the 16 lowering passes each step: undrained land 0%, lakes solid. Lakes
+cover 7.5–10% of land (Earth ~2–3%) because every closed basin fills to
+its spill point; E6's water balance will lower them. Cost: 10.5 →
+12.1 ms/iteration.
+
 ### E6. Surface water balance and sea level
 
 - **Per-lake water balance:** label depressions, and set each lake's level

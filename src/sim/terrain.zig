@@ -74,6 +74,9 @@ pub const Config = struct {
 /// Depression-filling and accumulation passes per erosion step. Even, so the
 /// ping-pong ends in the primary buffer.
 const fill_passes = 16;
+/// Reset passes before them (even), how far a rising lake's reset spreads
+/// per step, in texels.
+const reset_passes = 8;
 const accumulate_passes = 8;
 /// Fill passes right after a reset, to drain most land before the first step.
 const reset_fill_passes = 128;
@@ -137,6 +140,7 @@ pub const Terrain = struct {
     compose_pipeline: c.WGPUComputePipeline,
     fold_pipeline: c.WGPUComputePipeline,
     fill_pipeline: c.WGPUComputePipeline,
+    reset_pipeline: c.WGPUComputePipeline,
     route_pipeline: c.WGPUComputePipeline,
     accumulate_pipeline: c.WGPUComputePipeline,
     erode_pipeline: c.WGPUComputePipeline,
@@ -150,6 +154,7 @@ pub const Terrain = struct {
     fold_group: c.WGPUBindGroup,
     /// [0] water → water_next, [1] the reverse; likewise for accumulation.
     fill_groups: [2]c.WGPUBindGroup,
+    reset_groups: [2]c.WGPUBindGroup,
     route_group: c.WGPUBindGroup,
     accumulate_groups: [2]c.WGPUBindGroup,
     erode_group: c.WGPUBindGroup,
@@ -192,6 +197,7 @@ pub const Terrain = struct {
             .compose_pipeline = gpu.computePipeline("terrain compose", shader(grid.kind, "terrain_compose.wgsl")),
             .fold_pipeline = gpu.computePipeline("terrain fold", shader(grid.kind, "terrain_fold.wgsl")),
             .fill_pipeline = gpu.computePipeline("terrain fill", shader(grid.kind, "terrain_fill.wgsl")),
+            .reset_pipeline = gpu.computePipelineEntry("terrain fill reset", shader(grid.kind, "terrain_fill.wgsl"), "reset"),
             .route_pipeline = gpu.computePipeline("terrain route", shader(grid.kind, "terrain_route.wgsl")),
             .accumulate_pipeline = gpu.computePipeline("terrain accumulate", shader(grid.kind, "terrain_accumulate.wgsl")),
             .erode_pipeline = gpu.computePipeline("terrain erode", shader(grid.kind, "terrain_erode.wgsl")),
@@ -204,6 +210,7 @@ pub const Terrain = struct {
             .compose_group = undefined,
             .fold_group = undefined,
             .fill_groups = undefined,
+            .reset_groups = undefined,
             .route_group = undefined,
             .accumulate_groups = undefined,
             .erode_group = undefined,
@@ -226,7 +233,11 @@ pub const Terrain = struct {
             group(gpu, self.fill_pipeline, &.{ topo, params, b(self.height), b(self.water), b(self.water_next) }),
             group(gpu, self.fill_pipeline, &.{ topo, params, b(self.height), b(self.water_next), b(self.water) }),
         };
-        self.route_group = group(gpu, self.route_pipeline, &.{ topo, params, b(self.height), b(self.water), b(self.receiver) });
+        self.reset_groups = .{
+            group(gpu, self.reset_pipeline, &.{ topo, params, b(self.height), b(self.water), b(self.water_next) }),
+            group(gpu, self.reset_pipeline, &.{ topo, params, b(self.height), b(self.water_next), b(self.water) }),
+        };
+        self.route_group = group(gpu, self.route_pipeline, &.{ topo, params, b(self.height), b(self.water), b(self.receiver), b(self.flow) });
         self.accumulate_groups = .{
             group(gpu, self.accumulate_pipeline, &.{ topo, params, b(self.height), b(self.receiver), b(self.flow), b(self.flow_next) }),
             group(gpu, self.accumulate_pipeline, &.{ topo, params, b(self.height), b(self.receiver), b(self.flow_next), b(self.flow) }),
@@ -252,7 +263,7 @@ pub const Terrain = struct {
 
     pub fn deinit(self: *Terrain) void {
         for ([_]c.WGPUBindGroup{
-            self.init_group,           self.compose_group,        self.fold_group,  self.fill_groups[0], self.fill_groups[1], self.route_group,
+            self.init_group,           self.compose_group,        self.fold_group,  self.fill_groups[0], self.fill_groups[1], self.reset_groups[0], self.reset_groups[1], self.route_group,
             self.accumulate_groups[0], self.accumulate_groups[1], self.erode_group, self.display_group,
         }) |g| c.wgpuBindGroupRelease(g);
         for (self.flex_groups ++ self.isostasy_groups) |g| c.wgpuBindGroupRelease(g);
@@ -260,7 +271,7 @@ pub const Terrain = struct {
         c.wgpuComputePipelineRelease(self.hist_pipeline);
         for (self.flex_strides) |buf| c.wgpuBufferRelease(buf);
         for ([_]c.WGPUComputePipeline{
-            self.init_pipeline,       self.compose_pipeline, self.fold_pipeline,    self.fill_pipeline, self.route_pipeline,
+            self.init_pipeline,       self.compose_pipeline, self.fold_pipeline,    self.fill_pipeline, self.reset_pipeline, self.route_pipeline,
             self.accumulate_pipeline, self.erode_pipeline,   self.display_pipeline, self.flex_pipeline, self.isostasy_pipeline,
         }) |p| c.wgpuComputePipelineRelease(p);
         for ([_]c.WGPUBuffer{
@@ -346,14 +357,16 @@ pub const Terrain = struct {
         self.dispatch(pass, self.init_pipeline, self.init_group);
         c.wgpuComputePassEncoderEnd(pass);
         c.wgpuComputePassEncoderRelease(pass);
-        self.recordHydrology(encoder, reset_fill_passes);
+        self.recordHydrology(encoder, 0, reset_fill_passes);
         submit(gpu, encoder);
     }
 
     /// Water surface, flow directions and discharge for the current height:
-    /// `fill` depression-filling passes (even), routing, then accumulation.
-    fn recordHydrology(self: *Terrain, encoder: c.WGPUCommandEncoder, fill: usize) void {
+    /// `resets` and `fill` depression-filling passes (each even), routing, then
+    /// accumulation.
+    fn recordHydrology(self: *Terrain, encoder: c.WGPUCommandEncoder, resets: usize, fill: usize) void {
         var pass = c.wgpuCommandEncoderBeginComputePass(encoder, null);
+        for (0..resets) |i| self.dispatch(pass, self.reset_pipeline, self.reset_groups[i % 2]);
         for (0..fill) |i| self.dispatch(pass, self.fill_pipeline, self.fill_groups[i % 2]);
         self.dispatch(pass, self.route_pipeline, self.route_group);
         c.wgpuComputePassEncoderEnd(pass);
@@ -404,7 +417,7 @@ pub const Terrain = struct {
             self.dispatch(pass, self.isostasy_pipeline, self.isostasy_groups[result]);
             c.wgpuComputePassEncoderEnd(pass);
             c.wgpuComputePassEncoderRelease(pass);
-            self.recordHydrology(encoder, fill_passes);
+            self.recordHydrology(encoder, reset_passes, fill_passes);
             self.steps += 1;
             self.years += self.params.dt_years;
         }
