@@ -170,8 +170,12 @@ this file records the choices made while building, and the reasons for them.
   into the ocean every keyframe. With those fixed, the remaining sink is the
   70 km cap (with no cap the volume is conserved, but belts reach 48 km
   high). Continental *area* still falls from 40% to ~26% in 100 Myr as
-  collisions turn area into thickness; real orogens also spread sideways
-  (gravitational collapse, extrusion), which is not modelled yet.
+  collisions turn area into thickness. Since T3 (plan-tectonics.md),
+  thickness above 45 km collapses sideways at keyframes at a set
+  diffusivity, and spreads into oceanic crust on the same plate, which
+  becomes continental. The cap stays: between keyframes a collision stacks a
+  whole interval's convergence into one band, faster than keyframe-only
+  spreading can remove it.
 - **Motion: exact rotation from a keyframe.** Each iteration, each texel asks
   every plate k where its material was at the keyframe (rotate by `-|ω_k| t`
   about k's pole) and whether k owned that point then (nearest texel). No

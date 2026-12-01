@@ -99,10 +99,20 @@ pub const Config = struct {
     /// overriding plate, per keyframe.
     collision: f32 = 1.0,
     arc: f32 = 0.15,
-    /// Crust thicker than this (km) is capped; about Tibet's.
+    /// Crust thicker than this (km) is capped; about Tibet's. Between
+    /// keyframes a collision stacks a whole interval's convergence into one
+    /// band, which relaxation (only at keyframes) cannot spread in time;
+    /// without the cap, belts reach 90 km and 7–9 km elevations.
     max_thickness: f32 = 70,
-    /// How fast thickened crust spreads into a mountain belt (plates_relax.wgsl).
+    /// Share of the excess thickness difference moved per relaxation pass
+    /// (plates_relax.wgsl); stable below 0.25.
     relax: f32 = 0.2,
+    /// Collapse diffusivity (km²/Myr): relaxation passes per keyframe follow
+    /// from it, the time since the last keyframe and the texel size, so
+    /// spreading depends on neither the keyframe interval nor the
+    /// resolution. 1550 is 10 passes per Myr on the default sphere (28 km
+    /// texels); the 8 passes per keyframe used before T1 were ~200.
+    collapse_km2_per_myr: f32 = 1550,
 };
 
 pub const Layer = enum(u32) { plates = 0, crust = 1, age = 2, speed = 3, height = 4 };
@@ -156,8 +166,9 @@ comptime {
     std.debug.assert(@sizeOf(Params) == 80);
 }
 
-/// Thickness-relaxation passes per keyframe (even: the result ends in cur_crust).
-const relax_passes = 8;
+/// Bounds on thickness-relaxation passes per keyframe.
+const min_relax_passes = 2;
+const max_relax_passes = 256;
 
 /// Culling block size (texels per side); tile sizes must be multiples of it.
 const block_texels = 16;
@@ -765,7 +776,7 @@ pub const Plates = struct {
                 // result in cur_plate.
                 for (0..self.fillPasses()) |i| gpu_mod.dispatchTiles(pass, self.fill_pipeline, self.fill_groups[i % 2], self.grid.n, self.grid.tileCount());
                 // Spread the thickening into mountain belts (ping-pong, ends in cur_crust).
-                for (0..relax_passes) |i| gpu_mod.dispatchTiles(pass, self.relax_pipeline, self.relax_groups[i % 2], self.grid.n, self.grid.tileCount());
+                for (0..self.relaxPasses()) |i| gpu_mod.dispatchTiles(pass, self.relax_pipeline, self.relax_groups[i % 2], self.grid.n, self.grid.tileCount());
             }
             c.wgpuComputePassEncoderEnd(pass);
             c.wgpuComputePassEncoderRelease(pass);
@@ -791,6 +802,17 @@ pub const Plates = struct {
 
     /// Rift-closing passes needed at a keyframe: a rift is at most as wide as
     /// the fastest plate moved since the last keyframe. Always even.
+    /// Relaxation passes for the keyframe just reached, even (the result ends
+    /// in cur_crust). Each pass moves `relax` of the difference per texel
+    /// spacing, a diffusivity of relax × texel² per pass.
+    fn relaxPasses(self: *const Plates) usize {
+        if (self.config.relax <= 0) return 0;
+        const texel_km = self.grid.texelUnits() * kmPerUnit(self.grid.kind, self.config);
+        const want = @round(self.config.collapse_km2_per_myr * self.t_anchor / (self.config.relax * texel_km * texel_km));
+        const passes: usize = @intFromFloat(std.math.clamp(want, min_relax_passes, max_relax_passes));
+        return passes + passes % 2;
+    }
+
     fn fillPasses(self: *const Plates) usize {
         var max_speed: f64 = 0;
         for (self.plates()) |p| max_speed = @max(max_speed, p.motion[3]);

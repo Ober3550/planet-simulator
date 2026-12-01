@@ -1,7 +1,6 @@
 # Plan: tectonics changes (before erosion)
 
-Status: T0–T2, T5a and T5 done (results under each), and T3's relaxation
-threshold; the rest of T3 next. All processes in
+Status: T0–T3, T5a and T5 done (results under each); T4 next. All processes in
 this plan and the erosion plan are implemented before any parameter tuning
 (see "Tuning, last"). Follows [terrain-progress.md](terrain-progress.md),
 which records the current numbers and why they fall short.
@@ -167,8 +166,37 @@ The highest 1% of land falls to 4.5–5.5 km. Belts widen into plateaus with
 gentler fronts, which also cuts the steepest land slopes (p99 now 153 m/km,
 Earth 44).
 
-Done with T5: only thickness above 45 km relaxes. Still to do: the
-volume-conserving spread into oceanic crust and removing the cap.
+**Done.** Only thickness above 45 km relaxes (with T5). Relaxation is a
+collapse diffusivity, 1550 km²/Myr: passes per keyframe follow from it, the
+interval and the texel size (on the default sphere, 10 passes/Myr instead of
+~0.56 after T1 lengthened the intervals). A continental texel with excess
+pushes it into an oceanic neighbour on the same plate, which becomes
+continental. Volume is conserved by all of it.
+
+**The cap could not go.** Without it, p99 rose to 6.9–8.7 km, and faster
+spreading barely helped (6.6 km at 25 passes/Myr). The move pass rebuilds
+the current crust from the keyframe every iteration, so a collision stacks
+a whole interval's convergence (hundreds of km at 14 Myr) onto one band at
+double thickness or more, and relaxation only runs at keyframes. The
+70 km cap stays as the limit on that stacking. Removing it needs thickening
+spread across the deforming zone in the move pass, or shorter keyframes
+(T6).
+
+| Run | Land p50 / p90 / p99 (m) | Volume kept % | Land % | Hypsometry distance, land / whole (m) |
+|---|---|---|---|---|
+| Seed 1 | 553 / 1304 / 4565 → 576 / 1478 / 4691 | 90.7 → 92.2 | 31.5 → 31.6 | 233 / 653 → 173 / 634 |
+| Seed 2 | 551 / 1311 / 5840 → 574 / 1568 / 5346 | 89.0 → 90.4 | 30.6 → 30.9 | 225 / 641 → 173 / 625 |
+| Seed 3 | 505 / 1446 / 5723 → 541 / 2067 / 5122 | 92.8 → 94.3 | 31.0 → 31.4 | 197 / 506 → 122 / 483 |
+| Torus | 644 / 1903 / 5884 → 704 / 3017 / 5340 | 83.9 → 86.0 | 28.0 → 28.4 | 251 / 634 → 330 / 651 |
+
+(Earth land: 421 / 2118 / 4648.) Belts widen into higher ground: land p90
+moves towards Earth's on the sphere and p99 falls on two seeds of three.
+The steepest slopes ease a little (p99 105 → 104 m/km sphere, 91 → 86
+torus; Earth 44). Continental area barely moves: spreading into the ocean
+only happens where a belt reaches a passive margin. The torus overshoots
+(p90 3.0 km): it loses twice the sphere's volume at the cap, so it has
+more thickened crust to spread, a collision rate T4 should reduce.
+About 10% slower per iteration (more relaxation passes at keyframes).
 
 Relaxation becomes a rate per Myr: passes scale with the keyframe interval,
 so belt width no longer depends on how fast the slowest plate moves (see T1).
