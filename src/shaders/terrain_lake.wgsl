@@ -44,8 +44,8 @@
 // (inflow_pass reads `state` of the previous step: labels are the lowest
 // texel of each lake, so they are stable while the lake is.)
 @group(0) @binding(10) var<storage, read_write> surface: array<f32>;
-// Runoff per texel, in units of params.rain (orographic rain, E3).
-@group(0) @binding(11) var<storage, read> rain: array<f32>;
+// Runoff and potential evaporation per texel (terrain_rain.wgsl).
+@group(0) @binding(11) var<storage, read> runoff_field: array<vec2f>;
 @group(0) @binding(12) var<storage, read> rain_total: array<u32>;
 
 const no_label = 0xffffffffu;
@@ -118,7 +118,7 @@ fn inflow_pass(@builtin(global_invocation_id) id: vec3u) {
     let i = texel(id);
     let l = label[i];
     if (l != no_label) {
-        atomicAdd(&stats[5u * l + 2u], u32(runoff(rain[i], rain_total[0], rain_total[1])));
+        atomicAdd(&stats[5u * l + 2u], u32(runoff(runoff_field[i].x, rain_total[2], rain_total[1])));
     }
     if (is_sea(height[i])) {
         return;
@@ -199,8 +199,9 @@ fn finalize(@builtin(global_invocation_id) id: vec3u) {
     let inflow = f32(atomicLoad(&stats[5u * i + 2u]));
     let wet = f32(atomicLoad(&stats[5u * i + 3u]));
     let count = f32(atomicLoad(&stats[5u * i + 4u]));
-    // Evaporation per wet texel, in flow units (runoff per texel = rain).
-    let per_texel = params.evaporation * params.rain * params.flow_scale;
+    // Evaporation per wet texel, in flow units, at the potential rate where
+    // the lake's root texel lies (it varies only with latitude).
+    let per_texel = lake_evaporation(runoff_field[i].y, rain_total[2], rain_total[1]);
     var phi = phi_of(i);
     if (per_texel <= 0.0 || inflow >= per_texel * count) {
         phi = 1.0;

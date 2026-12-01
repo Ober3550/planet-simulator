@@ -289,6 +289,21 @@ Willett (1999) predicts the asymmetry. Combined with per-lake water balance
     7189 m and the dry ones 2476 m.
   - The torus has no latitude bands, so almost none of it is arid.
   - Time per iteration 34–35 → 37.8 ms (sphere), 11.5 → 12.4 ms (torus).
+- Runoff follows the climate (Budyko, Fu's form, `runoff_pass`): runoff =
+  P · ((1 + φ^w)^(1/w) − φ) with φ = PET / P, PET `pet_ratio` (2) × mean
+  land rain at the equator, falling to 0.15 of that at the poles; w = 2.6.
+  Lakes evaporate at PET where they lie, so desert lakes shrink and wet
+  ones spill. Runoff is normalised as rain was. At 100 Myr (seeds 1–2,
+  torus; before → after):
+  - runoff / rain 0.39–0.41 (Earth ~0.35) without tuning; the wettest 20%
+    of land yields 86–90% of the runoff;
+  - lake area 4.6 / 6.3 / 5.9 → 3.0 / 3.6 / 4.3% of land; lakes ≥ 10^5 km²
+    9 / 11 / 10 → 7 / 4 / 5; largest 564k / 1076k / 423k → 296k / 614k /
+    461k km² (Caspian 371k);
+  - the 10 largest basins' rivers (median) 3522 / 3928 / 3280 →
+    3641 / 4034 / 3991 km (Earth 4779 km, same routing);
+  - denudation 23.0 / 24.0 / 36.0 → 18.7 / 20.6 / 33.6 mm/kyr: with
+    m = 0.5, concentrating the same water erodes less in total.
 - What did not work:
   - Unnormalised rain: the land mean fell to 0.3–0.4, which cut discharge
     and with it erosion and basin size (largest 0.9–2.4 M km²).

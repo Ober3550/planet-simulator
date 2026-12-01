@@ -43,8 +43,10 @@
 // Runoff per texel, relative; terrain_common.wgsl `runoff` scales it to a
 // land mean of params.rain.
 @group(0) @binding(6) var<storage, read_write> rain: array<f32>;
-// Land total of `rain` (fixed point, rain_total_scale) and land texels.
+// Land totals (terrain_common.wgsl): rain, land texels, runoff.
 @group(0) @binding(7) var<storage, read_write> total: array<atomic<u32>>;
+// Per texel: runoff (relative to mean land rain) and potential evaporation.
+@group(0) @binding(8) var<storage, read_write> runoff_out: array<vec2f>;
 
 const pi = 3.14159265;
 
@@ -179,4 +181,49 @@ fn rain_total(@builtin(global_invocation_id) id: vec3u) {
     }
     atomicAdd(&total[0], u32(rain[i] * rain_total_scale));
     atomicAdd(&total[1], 1u);
+}
+
+// Runoff from rain by the Budyko relation (Fu's form): where potential
+// evaporation (PET) is small against rain, most rain runs off; where it is
+// large, nearly all of it evaporates. With φ = PET / P,
+//   runoff / P = (1 + φ^w)^(1/w) − φ.
+// So deserts yield almost no runoff and wet regions most of their rain:
+// Earth's runoff is far more uneven than its rain. Rain is taken relative
+// to the land mean; PET is `pet_ratio` at the equator, falling with
+// temperature towards the poles (the torus: a mid-latitude 0.6 of it).
+// Needs `rain_total` first; adds the land total of runoff.
+fn potential_evaporation(tile: u32, xy: vec2i) -> f32 {
+    if (!topo_is_sphere) {
+        return params.pet_ratio * 0.6;
+    }
+    let p = normalize(topo_frame(tile, texel_st(xy)).p);
+    let c = 1.0 - p.z * p.z; // cos² latitude
+    return params.pet_ratio * (0.15 + 0.85 * c);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn runoff_pass(@builtin(global_invocation_id) id: vec3u) {
+    let n = topo.grid.x;
+    if (id.x >= n || id.y >= n) {
+        return;
+    }
+    let i = texel_of(id);
+    let pet = potential_evaporation(id.z, vec2i(id.xy));
+    if (is_sea(height[i])) {
+        runoff_out[i] = vec2f(0.0, pet);
+        return;
+    }
+    let sum = atomicLoad(&total[0]);
+    let count = atomicLoad(&total[1]);
+    let mean = select(1.0, f32(sum) / rain_total_scale / f32(count), count > 0u && sum > 0u);
+    let p = rain[i] / mean;
+    var q = 0.0;
+    if (p > 1e-4) {
+        let phi = pet / p;
+        let w = params.budyko_w;
+        q = p * max(pow(1.0 + pow(phi, w), 1.0 / w) - phi, 0.0);
+    }
+    q = min(q, 8.0);
+    runoff_out[i] = vec2f(q, pet);
+    atomicAdd(&total[2], u32(q * rain_total_scale));
 }

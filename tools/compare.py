@@ -105,6 +105,11 @@ def load_dump(path):
     # Runoff per texel in units of flat coastal rain (E3).
     if os.path.exists(path + ".rain"):
         meta["rain"] = field(".rain", np.float32)
+    # Runoff (Budyko, relative to the land mean of rain) and potential
+    # evaporation per texel.
+    if os.path.exists(path + ".runoff"):
+        ro = np.fromfile(path + ".runoff", dtype=np.float32).reshape(tiles, pitch, pitch, 2)[:, halo : halo + n, halo : halo + n]
+        meta["runoff"], meta["pet"] = ro[..., 0], ro[..., 1]
     # Rock eroded and deposited since the terrain reset (m, fixed in space; E2).
     if os.path.exists(path + ".eroded"):
         meta["eroded"] = field(".eroded", np.float32)
@@ -666,7 +671,19 @@ def main():
             measures["rain"] = rain
             print("  rain on land: " + ", ".join(f"{k} {v:.2f}" for k, v in rain.items()))
             print("  (Earth: arid and hyper-arid ~20% of land, drylands ~41%: aridity index < 0.2 and < 0.65, UNEP)")
-        for key in ("lake_surface", "eroded", "deposited", "rain"):
+        if "runoff" in meta:
+            q, p = meta["runoff"][land], meta["rain"][land] / meta["rain"][land].mean()
+            qs = np.sort(q)[::-1]
+            ro = {
+                "runoff / rain": float(q.mean() / p.mean()),
+                "runoff from wettest 20% of land %": float(100 * qs[: len(qs) // 5].sum() / max(qs.sum(), 1e-9)),
+                "land with runoff < 0.1 × mean %": float(100 * (q < 0.1 * q.mean()).mean()),
+                "aridity index < 0.2 % (P / PET)": float(100 * (p / meta["pet"][land] < 0.2).mean()),
+            }
+            measures["runoff"] = ro
+            print("  runoff on land: " + ", ".join(f"{k} {v:.2f}" for k, v in ro.items()))
+            print("  (Earth: runoff / rain ~0.35 (Trenberth et al. 2007); arid and hyper-arid ~20% of land)")
+        for key in ("lake_surface", "eroded", "deposited", "rain", "runoff", "pet"):
             meta.pop(key, None)  # not JSON
         measures["lakes"] = ol
         measures["earth filled lakes"] = el

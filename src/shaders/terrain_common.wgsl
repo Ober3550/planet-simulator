@@ -53,8 +53,8 @@ struct TerrainParams {
     lift_relax: f32,     // share of the lift level above ground lost per texel
     eddy: f32,           // share of air arriving from all neighbours, not upwind
     background_moisture: f32, // moisture floor (air from aloft)
-    _pad2: f32,
-    _pad3: f32,
+    pet_ratio: f32,      // potential evaporation at the equator ÷ mean land rain
+    budyko_w: f32,       // Fu's Budyko parameter (runoff share of rain vs aridity)
 }
 
 @group(0) @binding(1) var<uniform> params: TerrainParams;
@@ -103,14 +103,24 @@ fn is_sea(h: f32) -> bool {
     return h <= sea_level_m;
 }
 
-// Rain (terrain_rain.wgsl) is relative; runoff at a texel in flow units is
-// scaled so the land mean is params.rain. `total` holds the land sum of rain
-// in fixed point and the land texel count.
+// Rain and runoff (terrain_rain.wgsl) are relative; runoff at a texel in
+// flow units is scaled so the land mean is params.rain. The rain total
+// buffer holds the land sums of rain and of runoff in fixed point
+// (rain_total_scale) and the land texel count: [rain, count, runoff].
 const rain_total_scale = 256.0;
 
-fn runoff(r: f32, sum: u32, count: u32) -> f32 {
-    let mean = select(1.0, f32(sum) / rain_total_scale / f32(count), count > 0u && sum > 0u);
-    return params.rain * r / mean * params.flow_scale;
+fn mean_runoff(sum: u32, count: u32) -> f32 {
+    return select(1.0, f32(sum) / rain_total_scale / f32(count), count > 0u && sum > 0u);
+}
+
+fn runoff(q: f32, sum: u32, count: u32) -> f32 {
+    return params.rain * q / mean_runoff(sum, count) * params.flow_scale;
+}
+
+// Evaporation from a lake texel in flow units: open water evaporates at the
+// potential rate `pet` (× params.evaporation), in the same units as runoff.
+fn lake_evaporation(pet: f32, sum: u32, count: u32) -> f32 {
+    return params.evaporation * params.rain * pet / mean_runoff(sum, count) * params.flow_scale;
 }
 
 // Sediment flux is fixed point: metres of rock over one texel, per step.

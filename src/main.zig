@@ -506,14 +506,14 @@ fn bench(gpu: *Gpu, gpa: std.mem.Allocator, io: std.Io, g: Grid, options: Option
             steps, coupled, coupled / @as(f64, @floatFromInt(iterations)), (coupled - total) / @as(f64, @floatFromInt(iterations * steps)),
         });
         if (options.dump) |path| {
-            // FILE.height, .water, .flow, .lake, .eroded, .deposited, .rain, .crust, .sediment:
+            // FILE.height, .water, .flow, .lake, .eroded, .deposited, .rain, .runoff, .crust, .sediment:
             // raw f32/u32/vec4f fields, halos included.
             const fields = [_]struct { ext: []const u8, buf: c.WGPUBuffer }{
                 .{ .ext = ".height", .buf = tr.height }, .{ .ext = ".water", .buf = tr.water },
                 .{ .ext = ".flow", .buf = tr.flow },     .{ .ext = ".crust", .buf = p.cur_crust },
                 .{ .ext = ".sediment", .buf = p.cur_sediment }, .{ .ext = ".lake", .buf = tr.lake },
                 .{ .ext = ".eroded", .buf = tr.eroded_total }, .{ .ext = ".deposited", .buf = tr.deposited_total },
-                .{ .ext = ".rain", .buf = tr.rain },
+                .{ .ext = ".rain", .buf = tr.rain }, .{ .ext = ".runoff", .buf = tr.runoff },
             };
             for (fields) |f| {
                 const bytes = try gpu.readBuffer(gpa, f.buf);
