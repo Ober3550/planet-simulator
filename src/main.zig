@@ -87,6 +87,7 @@ const usage =
     \\  --capture DIR            save globe/net BMPs to DIR
     \\  --capture-every X        capture interval in simulated time (default 2.5)
     \\  --bench N                time N iterations on the GPU, log per-kernel times, exit
+    \\  --freeze-after N         with --bench --erosion: stop the plates after N iterations, erode only
     \\  --dump FILE              with --bench: write the final plate ids to FILE; with --erosion
     \\                           also FILE.height/.water/.flow/.crust and FILE.json (tools/compare.py)
     \\  --rotation-test          run the icosphere rotation test instead of plates
@@ -113,6 +114,9 @@ const Options = struct {
     bench: ?u32 = null,
     /// With --bench: write the final plate ids here, to diff runs texel by texel.
     dump: ?[]const u8 = null,
+    /// With --bench --erosion: freeze the plates after this many iterations
+    /// and only erode (the decay test, plan-erosion.md E0).
+    freeze_after: ?u32 = null,
 };
 
 fn parseArgs(args: []const [:0]const u8) !Options {
@@ -129,6 +133,9 @@ fn parseArgs(args: []const [:0]const u8) !Options {
         } else if (std.mem.eql(u8, a, "--dump") and has_value) {
             i += 1;
             o.dump = args[i];
+        } else if (std.mem.eql(u8, a, "--freeze-after") and has_value) {
+            i += 1;
+            o.freeze_after = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, a, "--layer") and has_value) {
             i += 1;
             o.layer = std.meta.stringToEnum(plates_mod.Layer, args[i]) orelse return error.InvalidArguments;
@@ -485,10 +492,12 @@ fn bench(gpu: *Gpu, gpa: std.mem.Allocator, io: std.Io, g: Grid, options: Option
         }
         gpu.waitIdle();
         const t1 = c.glfwGetTime();
-        for (0..iterations) |_| {
-            const keyframes = p.keyframes;
-            p.advance(gpu, 1);
-            tr.followTectonics(gpu, p.keyframes != keyframes);
+        for (0..iterations) |it| {
+            if (options.freeze_after == null or it < options.freeze_after.?) {
+                const keyframes = p.keyframes;
+                p.advance(gpu, 1);
+                tr.followTectonics(gpu, p.keyframes != keyframes);
+            }
             tr.advance(gpu, &p, steps);
         }
         gpu.waitIdle();
@@ -497,11 +506,13 @@ fn bench(gpu: *Gpu, gpa: std.mem.Allocator, io: std.Io, g: Grid, options: Option
             steps, coupled, coupled / @as(f64, @floatFromInt(iterations)), (coupled - total) / @as(f64, @floatFromInt(iterations * steps)),
         });
         if (options.dump) |path| {
-            // FILE.height, .water, .flow, .lake, .crust, .sediment: raw f32/u32/vec4f fields, halos included.
+            // FILE.height, .water, .flow, .lake, .eroded, .deposited, .crust, .sediment:
+            // raw f32/u32/vec4f fields, halos included.
             const fields = [_]struct { ext: []const u8, buf: c.WGPUBuffer }{
                 .{ .ext = ".height", .buf = tr.height }, .{ .ext = ".water", .buf = tr.water },
                 .{ .ext = ".flow", .buf = tr.flow },     .{ .ext = ".crust", .buf = p.cur_crust },
                 .{ .ext = ".sediment", .buf = p.cur_sediment }, .{ .ext = ".lake", .buf = tr.lake },
+                .{ .ext = ".eroded", .buf = tr.eroded_total }, .{ .ext = ".deposited", .buf = tr.deposited_total },
             };
             for (fields) |f| {
                 const bytes = try gpu.readBuffer(gpa, f.buf);

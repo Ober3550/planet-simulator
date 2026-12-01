@@ -53,9 +53,20 @@ pub const Mode = enum(c_int) {
 pub const Config = struct {
     /// Erosion steps per tectonic iteration; each covers myr_per_iteration / steps.
     steps_per_iteration: u32 = 2,
-    /// Stream-power K, in m^(1−2m)/yr.
+    /// Stream-power K, in m^(1−2m)/yr, at `k_reference_km` texels. 4e-7
+    /// gives Earth's mean continental denudation (~50 mm/kyr) but breaks the
+    /// drainage into small coastal basins (with flexure on); 5e-8 gives
+    /// ~7 mm/kyr and keeps large rivers (plan-erosion.md, E1).
     k_erosion: f32 = 5e-8,
     m: f32 = 0.5,
+    /// K is scaled by (texel / k_reference_km)^k_resolution_exponent so the
+    /// same setting gives the same denudation at any resolution. Measured
+    /// (sphere, 100 Myr, 56/28/14 km texels): at fixed K, denudation grows
+    /// ~texel^0.45 (coarser texels erode faster: the implicit step cuts each
+    /// texel towards its receiver whatever the texel size), so the exponent
+    /// is −0.45, not the +(1 − m) that shallower coarse slopes suggest.
+    k_resolution_exponent: f32 = -0.45,
+    k_reference_km: f32 = 27.9,
     /// Hillslope diffusivity, m²/yr.
     kappa: f32 = 50,
     /// Runoff per texel, 0..1.
@@ -74,6 +85,15 @@ pub const Config = struct {
     /// runoff ~0.3 m/yr, so ~4. A lake whose inflow cannot supply it stands
     /// below its spill point (terrain_lake.wgsl); 0 fills every depression.
     evaporation: f32 = 4,
+    /// Davy & Lague deposition coefficient G: a river deposits G / (its
+    /// drainage in texels) of its sediment flux per texel; ~1 (Yuan et al.
+    /// 2019). 0 is detachment-limited (rock leaves the system).
+    deposition: f32 = 1,
+    /// Marine sediment fills up to this depth below sea level (m): wave
+    /// base, the shelf.
+    shelf_m: f32 = 100,
+    /// Steepest gradient marine sediment builds: the continental slope (~3°).
+    marine_slope: f32 = 0.05,
 };
 
 /// Depression-filling and accumulation passes per erosion step. Even, so the
@@ -87,6 +107,8 @@ const accumulate_passes = 8;
 /// they label lakes far wider than this many texels.
 const label_passes = 16;
 const lake_stats = 5;
+/// Sediment transport passes per step (even, ping-pong).
+const sediment_passes = 8;
 /// Fill passes right after a reset, to drain most land before the first step.
 const reset_fill_passes = 128;
 /// Fixed-point units of flow per texel of rain. 64 × 5.3 M texels (sphere at
@@ -114,10 +136,14 @@ pub const Params = extern struct {
     grey_knee: f32 = 300,
     roughness: f32 = 0,
     evaporation: f32 = 0,
+    deposition: f32 = 0,
+    shelf_m: f32 = 0,
+    marine_slope: f32 = 0,
+    _pad: f32 = 0,
 };
 
 comptime {
-    std.debug.assert(@sizeOf(Params) == 64);
+    std.debug.assert(@sizeOf(Params) == 80);
 }
 
 pub const flag_land_only: u32 = 1;
@@ -143,6 +169,13 @@ pub const Terrain = struct {
     lake_stats: c.WGPUBuffer,
     lake_state: c.WGPUBuffer,
     lake: c.WGPUBuffer,
+    /// Sediment flux arriving at each texel (fixed point, ping-pong), the
+    /// last step's fluvial incision, and since reset: rock eroded and
+    /// deposited (m).
+    sediment: [2]c.WGPUBuffer,
+    eroded: c.WGPUBuffer,
+    eroded_total: c.WGPUBuffer,
+    deposited_total: c.WGPUBuffer,
     /// Surface change since the last plate keyframe, fixed in space (m).
     delta: c.WGPUBuffer,
     /// Compensated load change since the keyframe (m of rock): crust thickness.
@@ -158,6 +191,8 @@ pub const Terrain = struct {
     reset_pipeline: c.WGPUComputePipeline,
     route_pipeline: c.WGPUComputePipeline,
     accumulate_pipeline: c.WGPUComputePipeline,
+    sediment_pipeline: c.WGPUComputePipeline,
+    sediment_groups: [2]c.WGPUBindGroup,
     lake_pipelines: [7]c.WGPUComputePipeline,
     /// label_init, label_step ×2, stats, inflow, wet, finalize, surface.
     lake_groups: [8]c.WGPUBindGroup,
@@ -211,6 +246,10 @@ pub const Terrain = struct {
             .lake_stats = gpu.buffer("lake stats", storage, texels * 4 * lake_stats),
             .lake_state = gpu.buffer("lake state", storage, texels * 16),
             .lake = gpu.buffer("lake surface", storage, texels * 4),
+            .sediment = .{ gpu.buffer("sediment flux a", storage, texels * 4), gpu.buffer("sediment flux b", storage, texels * 4) },
+            .eroded = gpu.buffer("eroded this step", storage, texels * 4),
+            .eroded_total = gpu.buffer("eroded since reset", storage, texels * 4),
+            .deposited_total = gpu.buffer("deposited since reset", storage, texels * 4),
             .delta = gpu.buffer("terrain change since keyframe", storage, texels * 4),
             .delta_thick = gpu.buffer("thickness change since keyframe", storage, texels * 4),
             .load = gpu.buffer("load change", storage, texels * 4),
@@ -222,6 +261,8 @@ pub const Terrain = struct {
             .reset_pipeline = gpu.computePipelineEntry("terrain fill reset", shader(grid.kind, "terrain_fill.wgsl"), "reset"),
             .route_pipeline = gpu.computePipeline("terrain route", shader(grid.kind, "terrain_route.wgsl")),
             .accumulate_pipeline = gpu.computePipeline("terrain accumulate", shader(grid.kind, "terrain_accumulate.wgsl")),
+            .sediment_pipeline = gpu.computePipeline("terrain sediment", shader(grid.kind, "terrain_sediment.wgsl")),
+            .sediment_groups = undefined,
             .lake_pipelines = .{
                 gpu.computePipelineEntry("lake label init", shader(grid.kind, "terrain_lake.wgsl"), "label_init"),
                 gpu.computePipelineEntry("lake label step", shader(grid.kind, "terrain_lake.wgsl"), "label_step"),
@@ -288,7 +329,11 @@ pub const Terrain = struct {
             group(gpu, lp[5], &.{ topo, params, .none, .none, .none, .none, .none, b(lab), b(self.lake_stats), b(self.lake_state) }),
             group(gpu, lp[6], &.{ topo, .none, b(self.height), .none, .none, .none, .none, b(lab), .none, b(self.lake_state), b(self.lake) }),
         };
-        self.erode_group = group(gpu, self.erode_pipeline, &.{ topo, params, b(self.height), b(self.water), b(self.receiver), b(self.flow), b(self.height_next), b(self.load) });
+        self.erode_group = group(gpu, self.erode_pipeline, &.{ topo, params, b(self.height), b(self.water), b(self.receiver), b(self.flow), b(self.height_next), b(self.load), b(self.sediment[0]), b(self.eroded), b(self.eroded_total), b(self.deposited_total) });
+        self.sediment_groups = .{
+            group(gpu, self.sediment_pipeline, &.{ topo, params, b(self.height), b(self.water), b(self.receiver), b(self.flow), b(self.eroded), b(self.sediment[0]), b(self.sediment[1]) }),
+            group(gpu, self.sediment_pipeline, &.{ topo, params, b(self.height), b(self.water), b(self.receiver), b(self.flow), b(self.eroded), b(self.sediment[1]), b(self.sediment[0]) }),
+        };
         for (&self.flex_strides, &self.flex_groups, 0..) |*stride, *g, k| {
             stride.* = gpu.buffer("flexure stride", c.WGPUBufferUsage_Uniform | c.WGPUBufferUsage_CopyDst, 16);
             const src = if (k == 0) self.load else self.smooth[(k + 1) % 2];
@@ -312,7 +357,9 @@ pub const Terrain = struct {
             self.init_group,           self.compose_group,        self.fold_group,  self.fill_groups[0], self.fill_groups[1], self.reset_groups[0], self.reset_groups[1], self.route_group,
             self.accumulate_groups[0], self.accumulate_groups[1], self.erode_group, self.display_group,
         }) |g| c.wgpuBindGroupRelease(g);
-        for (self.flex_groups ++ self.isostasy_groups ++ self.lake_groups) |g| c.wgpuBindGroupRelease(g);
+        for (self.flex_groups ++ self.isostasy_groups ++ self.lake_groups ++ self.sediment_groups) |g| c.wgpuBindGroupRelease(g);
+        c.wgpuComputePipelineRelease(self.sediment_pipeline);
+        for ([_]c.WGPUBuffer{ self.sediment[0], self.sediment[1], self.eroded, self.eroded_total, self.deposited_total }) |buf| c.wgpuBufferRelease(buf);
         for (self.lake_pipelines) |p| c.wgpuComputePipelineRelease(p);
         for ([_]c.WGPUBuffer{ self.lake_label[0], self.lake_label[1], self.lake_stats, self.lake_state, self.lake }) |buf| c.wgpuBufferRelease(buf);
         c.wgpuBindGroupRelease(self.hist_group);
@@ -331,7 +378,7 @@ pub const Terrain = struct {
 
     pub fn fieldBytes(self: *const Terrain) u64 {
         var total: u64 = 0;
-        for ([_]c.WGPUBuffer{ self.height, self.height_next, self.water, self.water_next, self.receiver, self.flow, self.flow_next, self.delta, self.delta_thick, self.load, self.smooth[0], self.smooth[1], self.lake_label[0], self.lake_label[1], self.lake_stats, self.lake_state, self.lake }) |buf|
+        for ([_]c.WGPUBuffer{ self.height, self.height_next, self.water, self.water_next, self.receiver, self.flow, self.flow_next, self.delta, self.delta_thick, self.load, self.smooth[0], self.smooth[1], self.lake_label[0], self.lake_label[1], self.lake_stats, self.lake_state, self.lake, self.sediment[0], self.sediment[1], self.eroded, self.eroded_total, self.deposited_total }) |buf|
             total += c.wgpuBufferGetSize(buf);
         return total;
     }
@@ -349,7 +396,8 @@ pub const Terrain = struct {
         };
         const texels: f64 = @floatFromInt(@as(u64, self.grid.n) * self.grid.n * self.grid.tileCount());
         self.params.dt_years = @floatCast(self.stepYears(plates));
-        self.params.k_erosion = self.config.k_erosion;
+        const texel_km = @sqrt(area_units / texels) * km;
+        self.params.k_erosion = @floatCast(self.config.k_erosion * std.math.pow(f64, texel_km / self.config.k_reference_km, self.config.k_resolution_exponent));
         self.params.m = self.config.m;
         self.params.kappa = self.config.kappa;
         self.params.rain = self.config.rain;
@@ -359,6 +407,9 @@ pub const Terrain = struct {
         self.params.seed = plates.config.seed;
         self.params.roughness = self.config.roughness;
         self.params.evaporation = self.config.evaporation;
+        self.params.deposition = self.config.deposition;
+        self.params.shelf_m = self.config.shelf_m;
+        self.params.marine_slope = self.config.marine_slope;
         c.wgpuQueueWriteBuffer(gpu.queue, self.params_buffer, 0, &self.params, @sizeOf(Params));
         self.writeFlexure(gpu);
     }
@@ -402,6 +453,8 @@ pub const Terrain = struct {
         self.reset_myr = plates.simTimeMyr();
         const encoder = c.wgpuDeviceCreateCommandEncoder(gpu.device, null);
         defer c.wgpuCommandEncoderRelease(encoder);
+        for ([_]c.WGPUBuffer{ self.sediment[0], self.sediment[1], self.eroded, self.eroded_total, self.deposited_total, self.lake_state }) |buf|
+            c.wgpuCommandEncoderClearBuffer(encoder, buf, 0, c.wgpuBufferGetSize(buf));
         const pass = c.wgpuCommandEncoderBeginComputePass(encoder, null);
         self.dispatch(pass, self.init_pipeline, self.init_group);
         c.wgpuComputePassEncoderEnd(pass);
@@ -435,6 +488,17 @@ pub const Terrain = struct {
             c.wgpuCommandEncoderClearBuffer(encoder, dst, 0, c.wgpuBufferGetSize(dst));
             pass = c.wgpuCommandEncoderBeginComputePass(encoder, null);
             self.dispatch(pass, self.accumulate_pipeline, self.accumulate_groups[i % 2]);
+            c.wgpuComputePassEncoderEnd(pass);
+            c.wgpuComputePassEncoderRelease(pass);
+        }
+
+        // Sediment flux over the new routing (ends in sediment[0], which the
+        // next erosion step deposits from).
+        for (0..sediment_passes) |i| {
+            const dst = self.sediment[1 - i % 2];
+            c.wgpuCommandEncoderClearBuffer(encoder, dst, 0, c.wgpuBufferGetSize(dst));
+            pass = c.wgpuCommandEncoderBeginComputePass(encoder, null);
+            self.dispatch(pass, self.sediment_pipeline, self.sediment_groups[i % 2]);
             c.wgpuComputePassEncoderEnd(pass);
             c.wgpuComputePassEncoderRelease(pass);
         }

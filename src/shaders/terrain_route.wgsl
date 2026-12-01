@@ -1,6 +1,7 @@
 // Flow routing on the water surface. Strictly downhill, so there are no
-// cycles. Sea texels, and land whose depression is not filled yet, have no
-// receiver.
+// cycles. Land whose depression is not filled yet has no receiver. Sea
+// texels get the steepest descent of the sea floor (single direction), along
+// which marine sediment travels (terrain_sediment.wgsl).
 //
 // Erosion cuts towards the steepest descent (D8). Discharge is shared among
 // all downhill neighbours, in proportion to slope^p (multiple flow
@@ -31,7 +32,21 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let i = field_index(id.z, xy);
     var best = no_receiver;
     var packed = 0u;
-    if (!is_sea(height[i])) {
+    if (is_sea(height[i])) {
+        let f = topo_frame(id.z, texel_st(xy));
+        let h = height[i];
+        var best_slope = 0.0;
+        for (var d = 0; d < 8; d++) {
+            let slope = (h - height[neighbour(id.z, xy, offsets[d])]) / neighbour_distance(f, offsets[d]);
+            if (slope > best_slope) {
+                best_slope = slope;
+                best = u32(d);
+            }
+        }
+        if (best != no_receiver) {
+            packed = 7u << (8u + 3u * best);
+        }
+    } else {
         let f = topo_frame(id.z, texel_st(xy));
         let w = water[i];
         var slopes: array<f32, 8>;

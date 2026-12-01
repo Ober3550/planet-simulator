@@ -100,6 +100,10 @@ def load_dump(path):
     # Lake surfaces at their water balance (E6); older dumps: the filled surface.
     if os.path.exists(path + ".lake"):
         meta["lake_surface"] = field(".lake", np.float32)
+    # Rock eroded and deposited since the terrain reset (m, fixed in space; E2).
+    if os.path.exists(path + ".eroded"):
+        meta["eroded"] = field(".eroded", np.float32)
+        meta["deposited"] = field(".deposited", np.float32)
     return meta, height, water, flow, crust, start, sediment
 
 
@@ -457,8 +461,21 @@ def main():
         # point, no evaporation); real lakes are far fewer (HydroLAKES).
         ol = our_lakes(meta, h, water, 5.0)
         el = earth_filled_lakes(z, lat, 5.0)
-        if "lake_surface" in meta:
-            del meta["lake_surface"]  # not JSON
+        if "eroded" in meta:
+            er, dp = meta["eroded"], meta["deposited"]
+            sea = h <= 0
+            years = meta["myr"] * 1e6
+            mass = {
+                "denudation mm/kyr": float(er[land].sum() / land.sum() / years * 1e6),
+                "deposited / eroded %": float(100 * dp.sum() / max(er.sum(), 1e-9)),
+                "deposited at sea %": float(100 * dp[sea].sum() / max(dp.sum(), 1e-9)),
+                "deposited in lakes/basins %": float(100 * dp[land & (water < 1e8) & (water > h + 0.01)].sum() / max(dp.sum(), 1e-9)),
+            }
+            measures["sediment budget"] = mass
+            print("  sediment budget since reset: " + ", ".join(f"{k} {v:.1f}" for k, v in mass.items()))
+            print("  (Earth: mean continental denudation ~50 mm/kyr)")
+        for key in ("lake_surface", "eroded", "deposited"):
+            meta.pop(key, None)  # not JSON
         measures["lakes"] = ol
         measures["earth filled lakes"] = el
         print()

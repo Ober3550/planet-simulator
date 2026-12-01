@@ -43,6 +43,10 @@ struct TerrainParams {
     grey_knee: f32,      // stretched grey scale: metres of near-linear range
     roughness: f32,      // metres of fine-scale relief added at reset
     evaporation: f32,    // lake evaporation per texel, in units of runoff per texel
+    deposition: f32,     // Davy & Lague deposition coefficient G
+    shelf_m: f32,        // marine sediment fills up to this depth below sea level
+    marine_slope: f32,   // steepest gradient marine sediment builds (continental slope)
+    _pad: f32,
 }
 
 @group(0) @binding(1) var<uniform> params: TerrainParams;
@@ -89,4 +93,37 @@ fn neighbour_distance(f: Frame, o: vec2i) -> f32 {
 
 fn is_sea(h: f32) -> bool {
     return h <= sea_level_m;
+}
+
+// Sediment flux is fixed point: metres of rock over one texel, per step.
+const sediment_scale = 1000.0;
+
+// Sediment deposited (m) at a texel from the flux arriving there, `qs`
+// (m over a texel), plan-erosion.md E2:
+//   - no receiver (a pit not drained yet, or a sea-floor low): all of it;
+//   - sea: fills up to `shelf_m` below sea level, but no higher than
+//     `marine_slope` above its downslope neighbour, so shelves build out
+//     and end in a continental slope;
+//   - a depression (filled water above the bed: lake or dry basin floor):
+//     traps all of it, up to the filled surface, so lakes fill from their
+//     deltas;
+//   - a river: Davy & Lague (2009), deposition rate G·Qs/A, i.e. a share
+//     G / (drainage in texels) per texel.
+// Must give the same answer in terrain_sediment.wgsl (which carries the
+// rest downstream) and terrain_erode.wgsl (which applies it).
+fn deposition(qs: f32, h: f32, w: f32, texels: f32, has_down: bool, h_down: f32, dist: f32) -> f32 {
+    if (qs <= 0.0) {
+        return 0.0;
+    }
+    if (!has_down) {
+        return qs;
+    }
+    if (is_sea(h)) {
+        let cap = min(sea_level_m - params.shelf_m, h_down + params.marine_slope * dist);
+        return clamp(cap - h, 0.0, qs);
+    }
+    if (w < unknown_water && w > h + 0.01) {
+        return min(qs, w - h);
+    }
+    return qs * min(1.0, params.deposition / max(texels, 1.0));
 }

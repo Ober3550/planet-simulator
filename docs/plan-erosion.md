@@ -62,6 +62,47 @@ band, without continents flattening within 50 Myr.
 that keeps belts alive. E2–E5 add the missing processes rather than forcing
 K.
 
+**Done (resolution-aware K, decay test; K not re-tuned).**
+- K is set at a reference texel size (27.9 km) and scaled by
+  (texel / 27.9 km)^−0.45. The exponent was measured, not assumed: at a
+  fixed K, 100 Myr runs at 56, 28 and 14 km texels denuded 99, 52 and
+  27 mm/kyr, so coarse texels erode faster (the implicit step cuts each
+  texel towards its receiver whatever its size). The plan's +(1 − m) had
+  the wrong sign. With the scaling, the three resolutions give 57, 52 and
+  52 mm/kyr.
+- `--bench N --freeze-after M` stops the plates after M iterations and
+  only erodes: the decay test. From a 50 Myr world:
+
+  | K | land p99 at freeze | +50 Myr | +100 Myr | shelf % at +100 |
+  |---|---:|---:|---:|---:|
+  | 4e-7 | 3646 m | 2491 m | 1939 m | 4.6 |
+  | 5e-8 | 4453 m | 3967 m | 3664 m | 2.2 |
+
+- K sweep (sphere, 100 Myr, deposition on):
+
+  | K | denudation mm/kyr | land p99 | inland relief p50 | lakes % of land | river texels % | largest coastal basin |
+  |---|---:|---:|---:|---:|---:|---:|
+  | 0 | 0 | — | — | 8.9 | 2.0 | 1.43 M km² |
+  | 5e-8 | 7 | 4602 m | 295 m | 3.2 | 1.6 | 0.89 M km² |
+  | 1.5e-7 | 20 | — | — | 1.3 | 0.7 | 0.39 M km² |
+  | 4e-7 | 52 | 3765 m | 284 m | 0.6 | 0.3 | 0.34 M km² |
+  | 3.2e-6 | 463 | 3519 m | 730 m | 0.1 | — | — |
+
+  Earth: ~50 mm/kyr; largest basins 3–6.6 M km² at 0.25° (priority-flood
+  of ETOPO1), 43% of land in basins ≥ 1 M km².
+- **Why K stays at 5e-8:** at the K that gives Earth's denudation (4e-7),
+  the drainage breaks into short coastal rivers: the largest basin falls
+  to 0.34 M km² and the river texels (≥ 100 texels of drainage) to a sixth.
+  Turning off flexure (`flexure_km=0`) at the same K restores them (largest
+  basin 0.52 M km², river texels 1.6%); turning off diffusion, roughness or
+  lake evaporation does not. So erosion with flexural rebound is
+  fragmenting the drainage, likely by lifting the land around river
+  mouths, which sit at base level, as the catchment above them unloads.
+  That needs fixing before K can be raised.
+- Even with no erosion our largest basins (1.4 M km²) are a quarter of
+  Earth's: domed continents (thinned towards their margins) drain
+  radially. Earth's interiors sag and their margins and belts stand up.
+
 ### E2. Sediment transport and deposition
 
 Implement the erosion–deposition stream power law of Davy & Lague (2009) in
@@ -83,6 +124,29 @@ eroded first (it has a higher K than bedrock).
 
 **Risk:** sediment flux needs one more accumulation-style pass per step
 (flux scattered downstream), so expect ~+30% erosion step time.
+
+**Done (fluvial and marine deposition; no sediment layer yet).**
+- `deposition()` (terrain_common.wgsl) is applied in the erosion step:
+  - land: a share G/drainage texels of the incoming flux is deposited;
+    depressions trap it up to the filled surface;
+  - sea: fill up to `shelf_m` (100 m) below sea level, no steeper than
+    `marine_slope` from the downstream texel.
+- Sea texels get a steepest-descent receiver, so the flux carries on down
+  the shelf and slope.
+- terrain_sediment.wgsl carries the flux downstream (Jacobi scatter, 8
+  passes, fixed point) after the water. The next step deposits by the same
+  rule, so mass is conserved: 99.5–101% of eroded rock is deposited.
+- Deposits add load, so basins subside under them via flexure.
+- `.eroded` and `.deposited` dumps (totals since reset); compare.py prints
+  the sediment budget.
+- Results at 100 Myr (sphere seeds 1–2 and torus, K = 5e-8):
+  - lakes 6.6% → 3.2–4.4% of land (Earth's HydroLAKES 1.8%);
+  - only 25–33% of the deposit reaches the sea, and the shelf does not
+    grow (1.0% vs 5.3%): too much sediment stops on land at G = 1, and
+    too little is eroded at this K;
+  - time per iteration 16.2 → 21.0 ms.
+- Not yet: the sediment thickness field with a higher K than bedrock, and
+  diffusing marine sediment.
 
 ### E2a. Pelagic sediment (done ahead of the rest of E2)
 
