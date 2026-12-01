@@ -222,6 +222,38 @@ its spill point; E6's water balance will lower them. Cost: 10.5 →
 **Expected:** terminal salt lakes in dry basins. Sea level moves by tens to
 hundreds of metres over a run, which changes shelf area realistically.
 
+**Lake water balance done** (terrain_lake.wgsl). Filled texels are
+labelled by lake (min-label propagation with pointer jumping, 16 passes);
+per lake, atomics gather the lowest bed, the spill level, the texel count
+and the exact inflow (runoff on the lake plus every share of discharge sent
+into it, as the accumulation shares it). The level is a fraction of the way
+from bed to spill, moved each step towards the area where
+`evaporation` × area = inflow; the accumulation removes the evaporated
+share where water leaves the lake, all of it from a closed basin. Routing
+still uses the filled surface; a `lake` field holds the wet part (display,
+FILE.lake, compare.py). Evaporation is 4× land runoff (open water ~1.2 m/yr
+against ~0.3 m/yr runoff).
+
+compare.py now counts lakes (≥ 5 m deep) and sets them beside Earth's
+terrain filled to its spill points at the same resolution:
+
+| Sphere seed 1, 100 Myr | Earth's terrain, filled | Ours, no evaporation | Ours, evaporation 4 |
+|---|---|---|---|
+| Lakes | 5204 | 1607 | ~1500 |
+| Lake area, % of land | 11.7 | 6.4 | 6.6 (seed 2 7.2, torus 8.5) |
+| Land draining to closed lakes (within a tile; lower bound) | — | ~1% | 8–17% |
+
+Real lakes cover 1.8% of land (HydroLAKES). **Evaporation barely shrinks
+ours:** with uniform rain, most of our depressions get enough inflow to
+stay full; only basins with a large floor for their catchment close. On
+Earth, Earth-sized basins close because of climate (E3), and lakes in wet
+regions are few because they are short-lived: rivers fill them with
+sediment (E2) and cut down their outlets (E1). Those, not evaporation, are
+what remove the many small lakes. (A first version that measured inflow as
+the largest discharge at an exit undercounted it where flow leaves over
+several texels, and closed half the land's drainage.) Cost: 12.7 →
+16.2 ms/iteration. Sea level is still fixed.
+
 ### E7. High-resolution downscaling
 
 Once the coarse run matches the table, add the fine pass from the coupling

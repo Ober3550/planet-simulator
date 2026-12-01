@@ -97,6 +97,9 @@ def load_dump(path):
     if os.path.exists(path + ".start.crust"):
         start = np.fromfile(path + ".start.crust", dtype=np.float32).reshape(tiles, pitch, pitch, 4)[:, halo : halo + n, halo : halo + n]
     sediment = field(".sediment", np.float32) if os.path.exists(path + ".sediment") else None
+    # Lake surfaces at their water balance (E6); older dumps: the filled surface.
+    if os.path.exists(path + ".lake"):
+        meta["lake_surface"] = field(".lake", np.float32)
     return meta, height, water, flow, crust, start, sediment
 
 
@@ -337,7 +340,9 @@ def our_lakes(meta, h, water, depth_m):
     labels = np.full(h.shape, -1, np.int64)
     offset = 0
     for t in range(h.shape[0]):
-        lab = lake_labels(land[t] & (water[t] < 1e8) & (water[t] - h[t] >= depth_m))
+        surface = meta.get("lake_surface")
+        wet = (surface[t] - h[t] >= depth_m) if surface is not None else (water[t] < 1e8) & (water[t] - h[t] >= depth_m)
+        lab = lake_labels(land[t] & wet)
         lab[lab >= 0] += offset
         offset = max(offset, int(lab.max()) + 1)
         labels[t] = lab
@@ -452,6 +457,8 @@ def main():
         # point, no evaporation); real lakes are far fewer (HydroLAKES).
         ol = our_lakes(meta, h, water, 5.0)
         el = earth_filled_lakes(z, lat, 5.0)
+        if "lake_surface" in meta:
+            del meta["lake_surface"]  # not JSON
         measures["lakes"] = ol
         measures["earth filled lakes"] = el
         print()

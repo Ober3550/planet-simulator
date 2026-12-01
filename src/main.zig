@@ -497,11 +497,11 @@ fn bench(gpu: *Gpu, gpa: std.mem.Allocator, io: std.Io, g: Grid, options: Option
             steps, coupled, coupled / @as(f64, @floatFromInt(iterations)), (coupled - total) / @as(f64, @floatFromInt(iterations * steps)),
         });
         if (options.dump) |path| {
-            // FILE.height, .water, .flow, .crust, .sediment: raw f32/u32/vec4f fields, halos included.
+            // FILE.height, .water, .flow, .lake, .crust, .sediment: raw f32/u32/vec4f fields, halos included.
             const fields = [_]struct { ext: []const u8, buf: c.WGPUBuffer }{
                 .{ .ext = ".height", .buf = tr.height }, .{ .ext = ".water", .buf = tr.water },
                 .{ .ext = ".flow", .buf = tr.flow },     .{ .ext = ".crust", .buf = p.cur_crust },
-                .{ .ext = ".sediment", .buf = p.cur_sediment },
+                .{ .ext = ".sediment", .buf = p.cur_sediment }, .{ .ext = ".lake", .buf = tr.lake },
             };
             for (fields) |f| {
                 const bytes = try gpu.readBuffer(gpa, f.buf);
@@ -799,6 +799,7 @@ fn drawHydrologyTab(sim: *const Plates, pu: *PlateUi) void {
     if (c.igSliderInt("Steps / iteration", &steps, 1, 16, "%d", 0)) tc.steps_per_iteration = @intCast(steps);
     c.igTextDisabled("%.0f kyr per step.", sim.config.myr_per_iteration * 1000 / @as(f32, @floatFromInt(tc.steps_per_iteration)));
     _ = c.igSliderFloat("Erodibility K", &tc.k_erosion, 1e-9, 1e-5, "%.2e", c.ImGuiSliderFlags_Logarithmic);
+    _ = c.igSliderFloat("Lake evaporation", &tc.evaporation, 0, 20, "%.1f", 0);
     c.igSetItemTooltip("Stream power E = K A^m S. Higher cuts valleys faster.");
     _ = c.igSliderFloat("Area exponent m", &tc.m, 0.3, 0.7, "%.2f", 0);
     _ = c.igSliderFloat("Hillslope diffusion", &tc.kappa, 0, 1000, "%.0f m2/yr", c.ImGuiSliderFlags_Logarithmic);

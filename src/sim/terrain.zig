@@ -69,6 +69,11 @@ pub const Config = struct {
     /// Gradient imposed across filled depressions (also sets how fast a lake
     /// rises when uplift raises its outlet).
     min_slope: f32 = 2e-5,
+    /// Evaporation from a lake's surface per unit area, in units of the
+    /// runoff from land (`rain`). Earth: open water ~1.2 m/yr against land
+    /// runoff ~0.3 m/yr, so ~4. A lake whose inflow cannot supply it stands
+    /// below its spill point (terrain_lake.wgsl); 0 fills every depression.
+    evaporation: f32 = 4,
 };
 
 /// Depression-filling and accumulation passes per erosion step. Even, so the
@@ -78,6 +83,10 @@ const fill_passes = 16;
 /// per step, in texels.
 const reset_passes = 8;
 const accumulate_passes = 8;
+/// Lake labelling passes per step (even, ping-pong); with pointer jumping
+/// they label lakes far wider than this many texels.
+const label_passes = 16;
+const lake_stats = 5;
 /// Fill passes right after a reset, to drain most land before the first step.
 const reset_fill_passes = 128;
 /// Fixed-point units of flow per texel of rain. 64 × 5.3 M texels (sphere at
@@ -104,7 +113,7 @@ pub const Params = extern struct {
     seed: u32 = 0,
     grey_knee: f32 = 300,
     roughness: f32 = 0,
-    _pad: f32 = 0,
+    evaporation: f32 = 0,
 };
 
 comptime {
@@ -128,6 +137,12 @@ pub const Terrain = struct {
     receiver: c.WGPUBuffer,
     flow: c.WGPUBuffer,
     flow_next: c.WGPUBuffer,
+    /// Lake labels (ping-pong), per-lake statistics and state, and the lake
+    /// surface (terrain_lake.wgsl).
+    lake_label: [2]c.WGPUBuffer,
+    lake_stats: c.WGPUBuffer,
+    lake_state: c.WGPUBuffer,
+    lake: c.WGPUBuffer,
     /// Surface change since the last plate keyframe, fixed in space (m).
     delta: c.WGPUBuffer,
     /// Compensated load change since the keyframe (m of rock): crust thickness.
@@ -143,6 +158,9 @@ pub const Terrain = struct {
     reset_pipeline: c.WGPUComputePipeline,
     route_pipeline: c.WGPUComputePipeline,
     accumulate_pipeline: c.WGPUComputePipeline,
+    lake_pipelines: [7]c.WGPUComputePipeline,
+    /// label_init, label_step ×2, stats, inflow, wet, finalize, surface.
+    lake_groups: [8]c.WGPUBindGroup,
     erode_pipeline: c.WGPUComputePipeline,
     flex_pipeline: c.WGPUComputePipeline,
     isostasy_pipeline: c.WGPUComputePipeline,
@@ -189,6 +207,10 @@ pub const Terrain = struct {
             .receiver = gpu.buffer("receiver", storage, texels * 4),
             .flow = gpu.buffer("flow", storage, texels * 4),
             .flow_next = gpu.buffer("flow next", storage, texels * 4),
+            .lake_label = .{ gpu.buffer("lake label a", storage, texels * 4), gpu.buffer("lake label b", storage, texels * 4) },
+            .lake_stats = gpu.buffer("lake stats", storage, texels * 4 * lake_stats),
+            .lake_state = gpu.buffer("lake state", storage, texels * 16),
+            .lake = gpu.buffer("lake surface", storage, texels * 4),
             .delta = gpu.buffer("terrain change since keyframe", storage, texels * 4),
             .delta_thick = gpu.buffer("thickness change since keyframe", storage, texels * 4),
             .load = gpu.buffer("load change", storage, texels * 4),
@@ -200,6 +222,16 @@ pub const Terrain = struct {
             .reset_pipeline = gpu.computePipelineEntry("terrain fill reset", shader(grid.kind, "terrain_fill.wgsl"), "reset"),
             .route_pipeline = gpu.computePipeline("terrain route", shader(grid.kind, "terrain_route.wgsl")),
             .accumulate_pipeline = gpu.computePipeline("terrain accumulate", shader(grid.kind, "terrain_accumulate.wgsl")),
+            .lake_pipelines = .{
+                gpu.computePipelineEntry("lake label init", shader(grid.kind, "terrain_lake.wgsl"), "label_init"),
+                gpu.computePipelineEntry("lake label step", shader(grid.kind, "terrain_lake.wgsl"), "label_step"),
+                gpu.computePipelineEntry("lake stats", shader(grid.kind, "terrain_lake.wgsl"), "stats_pass"),
+                gpu.computePipelineEntry("lake inflow", shader(grid.kind, "terrain_lake.wgsl"), "inflow_pass"),
+                gpu.computePipelineEntry("lake wet", shader(grid.kind, "terrain_lake.wgsl"), "wet_pass"),
+                gpu.computePipelineEntry("lake finalize", shader(grid.kind, "terrain_lake.wgsl"), "finalize"),
+                gpu.computePipelineEntry("lake surface", shader(grid.kind, "terrain_lake.wgsl"), "surface_pass"),
+            },
+            .lake_groups = undefined,
             .erode_pipeline = gpu.computePipeline("terrain erode", shader(grid.kind, "terrain_erode.wgsl")),
             .flex_pipeline = gpu.computePipeline("terrain flex", shader(grid.kind, "terrain_flex.wgsl")),
             .isostasy_pipeline = gpu.computePipeline("terrain isostasy", shader(grid.kind, "terrain_isostasy.wgsl")),
@@ -238,9 +270,23 @@ pub const Terrain = struct {
             group(gpu, self.reset_pipeline, &.{ topo, params, b(self.height), b(self.water_next), b(self.water) }),
         };
         self.route_group = group(gpu, self.route_pipeline, &.{ topo, params, b(self.height), b(self.water), b(self.receiver), b(self.flow) });
+        const lab = self.lake_label[0];
         self.accumulate_groups = .{
-            group(gpu, self.accumulate_pipeline, &.{ topo, params, b(self.height), b(self.receiver), b(self.flow), b(self.flow_next) }),
-            group(gpu, self.accumulate_pipeline, &.{ topo, params, b(self.height), b(self.receiver), b(self.flow_next), b(self.flow) }),
+            group(gpu, self.accumulate_pipeline, &.{ topo, params, b(self.height), b(self.receiver), b(self.flow), b(self.flow_next), b(lab), b(self.lake_state) }),
+            group(gpu, self.accumulate_pipeline, &.{ topo, params, b(self.height), b(self.receiver), b(self.flow_next), b(self.flow), b(lab), b(self.lake_state) }),
+        };
+        // Bindings: 2 height, 3 water, 4 flow, 5 receiver, 6 label_src, 7 label,
+        // 8 stats, 9 state, 10 surface. Labels end in lake_label[0].
+        const lp = self.lake_pipelines;
+        self.lake_groups = .{
+            group(gpu, lp[0], &.{ topo, .none, b(self.height), b(self.water), .none, .none, .none, b(lab) }),
+            group(gpu, lp[1], &.{ topo, .none, .none, .none, .none, .none, b(lab), b(self.lake_label[1]) }),
+            group(gpu, lp[1], &.{ topo, .none, .none, .none, .none, .none, b(self.lake_label[1]), b(lab) }),
+            group(gpu, lp[2], &.{ topo, .none, b(self.height), b(self.water), .none, .none, .none, b(lab), b(self.lake_stats) }),
+            group(gpu, lp[3], &.{ topo, params, b(self.height), .none, b(self.flow), b(self.receiver), .none, b(lab), b(self.lake_stats), b(self.lake_state) }),
+            group(gpu, lp[4], &.{ topo, .none, b(self.height), .none, .none, .none, .none, b(lab), b(self.lake_stats), b(self.lake_state) }),
+            group(gpu, lp[5], &.{ topo, params, .none, .none, .none, .none, .none, b(lab), b(self.lake_stats), b(self.lake_state) }),
+            group(gpu, lp[6], &.{ topo, .none, b(self.height), .none, .none, .none, .none, b(lab), .none, b(self.lake_state), b(self.lake) }),
         };
         self.erode_group = group(gpu, self.erode_pipeline, &.{ topo, params, b(self.height), b(self.water), b(self.receiver), b(self.flow), b(self.height_next), b(self.load) });
         for (&self.flex_strides, &self.flex_groups, 0..) |*stride, *g, k| {
@@ -250,7 +296,7 @@ pub const Terrain = struct {
         }
         for (&self.isostasy_groups, [_]c.WGPUBuffer{ self.load, self.smooth[0], self.smooth[1] }) |*g, smoothed|
             g.* = group(gpu, self.isostasy_pipeline, &.{ topo, .none, b(self.height_next), b(smoothed), b(self.height), b(self.delta), b(self.delta_thick) });
-        self.display_group = group(gpu, self.display_pipeline, &.{ topo, params, b(self.height), b(self.water), b(self.flow), b(plates.display), b(plates.cdf) });
+        self.display_group = group(gpu, self.display_pipeline, &.{ topo, params, b(self.height), b(self.water), b(self.flow), b(plates.display), b(plates.cdf), b(self.lake) });
         self.hist_group = group(gpu, self.hist_pipeline, &.{ topo, .none, b(self.height), b(plates.hist) });
         return self;
     }
@@ -266,7 +312,9 @@ pub const Terrain = struct {
             self.init_group,           self.compose_group,        self.fold_group,  self.fill_groups[0], self.fill_groups[1], self.reset_groups[0], self.reset_groups[1], self.route_group,
             self.accumulate_groups[0], self.accumulate_groups[1], self.erode_group, self.display_group,
         }) |g| c.wgpuBindGroupRelease(g);
-        for (self.flex_groups ++ self.isostasy_groups) |g| c.wgpuBindGroupRelease(g);
+        for (self.flex_groups ++ self.isostasy_groups ++ self.lake_groups) |g| c.wgpuBindGroupRelease(g);
+        for (self.lake_pipelines) |p| c.wgpuComputePipelineRelease(p);
+        for ([_]c.WGPUBuffer{ self.lake_label[0], self.lake_label[1], self.lake_stats, self.lake_state, self.lake }) |buf| c.wgpuBufferRelease(buf);
         c.wgpuBindGroupRelease(self.hist_group);
         c.wgpuComputePipelineRelease(self.hist_pipeline);
         for (self.flex_strides) |buf| c.wgpuBufferRelease(buf);
@@ -283,7 +331,7 @@ pub const Terrain = struct {
 
     pub fn fieldBytes(self: *const Terrain) u64 {
         var total: u64 = 0;
-        for ([_]c.WGPUBuffer{ self.height, self.height_next, self.water, self.water_next, self.receiver, self.flow, self.flow_next, self.delta, self.delta_thick, self.load, self.smooth[0], self.smooth[1] }) |buf|
+        for ([_]c.WGPUBuffer{ self.height, self.height_next, self.water, self.water_next, self.receiver, self.flow, self.flow_next, self.delta, self.delta_thick, self.load, self.smooth[0], self.smooth[1], self.lake_label[0], self.lake_label[1], self.lake_stats, self.lake_state, self.lake }) |buf|
             total += c.wgpuBufferGetSize(buf);
         return total;
     }
@@ -310,6 +358,7 @@ pub const Terrain = struct {
         self.params.min_slope = self.config.min_slope;
         self.params.seed = plates.config.seed;
         self.params.roughness = self.config.roughness;
+        self.params.evaporation = self.config.evaporation;
         c.wgpuQueueWriteBuffer(gpu.queue, self.params_buffer, 0, &self.params, @sizeOf(Params));
         self.writeFlexure(gpu);
     }
@@ -369,6 +418,14 @@ pub const Terrain = struct {
         for (0..resets) |i| self.dispatch(pass, self.reset_pipeline, self.reset_groups[i % 2]);
         for (0..fill) |i| self.dispatch(pass, self.fill_pipeline, self.fill_groups[i % 2]);
         self.dispatch(pass, self.route_pipeline, self.route_group);
+        // Lakes at their water balance, from the previous step's discharge.
+        self.dispatch(pass, self.lake_pipelines[0], self.lake_groups[0]);
+        for (0..label_passes) |i| self.dispatch(pass, self.lake_pipelines[1], self.lake_groups[1 + i % 2]);
+        c.wgpuComputePassEncoderEnd(pass);
+        c.wgpuComputePassEncoderRelease(pass);
+        c.wgpuCommandEncoderClearBuffer(encoder, self.lake_stats, 0, c.wgpuBufferGetSize(self.lake_stats));
+        pass = c.wgpuCommandEncoderBeginComputePass(encoder, null);
+        for (2..7) |k| self.dispatch(pass, self.lake_pipelines[k], self.lake_groups[k + 1]);
         c.wgpuComputePassEncoderEnd(pass);
         c.wgpuComputePassEncoderRelease(pass);
 

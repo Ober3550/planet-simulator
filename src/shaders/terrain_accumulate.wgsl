@@ -2,7 +2,8 @@
 //   flow'(i) = runoff(i) + Σ share of flow(j) over the texels j that drain
 //   into i, shared by the routing weights (terrain_route.wgsl). Integer
 //   shares round down; the remainder goes to the steepest receiver, so no
-//   flow is lost.
+//   flow is lost. Where water leaves a lake, the share its surface
+//   evaporates is removed (terrain_lake.wgsl): all of it from a closed basin.
 // Scattered with integer atomics, so the sum is exact and order-independent
 // (deterministic). Flow persists between iterations, so a few passes per
 // iteration converge as the river network settles. `dst` must be cleared.
@@ -11,6 +12,8 @@
 @group(0) @binding(3) var<storage, read> receiver: array<u32>;
 @group(0) @binding(4) var<storage, read> src: array<u32>;
 @group(0) @binding(5) var<storage, read_write> dst: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read> lake_label: array<u32>;
+@group(0) @binding(7) var<storage, read> lake_state: array<vec4f>;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -33,7 +36,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     for (var d = 0u; d < 8u; d++) {
         total += (packed >> (8u + 3u * d)) & 7u;
     }
-    let q = src[i];
+    var q = src[i];
+    let l = lake_label[i];
+    if (l != 0xffffffffu && lake_label[neighbour(id.z, xy, offsets[r])] != l) {
+        q -= min(q, u32(round(f32(q) * lake_state[l].z)));
+    }
     var given = 0u;
     for (var d = 0u; d < 8u; d++) {
         let wt = (packed >> (8u + 3u * d)) & 7u;

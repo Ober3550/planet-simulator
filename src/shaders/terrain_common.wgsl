@@ -22,6 +22,9 @@
 //            each of the 8 directions, how discharge is shared (see
 //            terrain_route.wgsl).
 //   flow     discharge in fixed point: `flow_scale` units per texel of rain
+//   lake     the lake surface where a lake stands at its water balance, else
+//            `no_lake` (terrain_lake.wgsl); `water` stays the filled surface
+//            water is routed over
 
 struct TerrainParams {
     dt_years: f32,       // time per erosion iteration
@@ -39,7 +42,7 @@ struct TerrainParams {
     seed: u32,
     grey_knee: f32,      // stretched grey scale: metres of near-linear range
     roughness: f32,      // metres of fine-scale relief added at reset
-    _pad: f32,
+    evaporation: f32,    // lake evaporation per texel, in units of runoff per texel
 }
 
 @group(0) @binding(1) var<uniform> params: TerrainParams;
@@ -48,6 +51,7 @@ const no_receiver = 8u;
 const receiver_mask = 15u;
 const unknown_water = 1e9;
 const lake_depth_m = 5.0;
+const no_lake = -1e9;
 
 // 8-neighbourhood in tile coordinates.
 const offsets = array<vec2i, 8>(

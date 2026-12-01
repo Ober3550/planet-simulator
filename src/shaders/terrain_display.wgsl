@@ -7,6 +7,7 @@
 @group(0) @binding(4) var<storage, read> flow: array<u32>;
 @group(0) @binding(5) var<storage, read_write> display: array<u32>;
 @group(0) @binding(6) var<storage, read> cdf: array<f32>; // equalised grey scale (height_cdf.wgsl)
+@group(0) @binding(7) var<storage, read> lake: array<f32>;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -32,8 +33,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if ((params.flags & 2u) != 0u && !is_sea(z)) {
         let blue = vec3f(0.20, 0.50, 1.00);
         let w = water[src];
-        if (w >= z + lake_depth_m && w < unknown_water) {
+        if (lake[src] >= z + lake_depth_m) {
             colour = mix(colour, blue, 0.75);
+        } else if (w > z + 0.01 && w < unknown_water) {
+            // The dry floor of a basin whose lake stands below its spill
+            // point: no river is drawn across it.
         } else {
             let texels = f32(flow[src]) / params.flow_scale;
             if (texels >= params.river_texels) {
