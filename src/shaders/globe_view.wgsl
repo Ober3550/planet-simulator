@@ -81,7 +81,7 @@ fn fs(in: VsOut) -> @location(0) vec4f {
     }
 
     let tc = ico_inverse(normalize(h.pos));
-    var colour = field_colour(field_bilinear(tc, true));
+    var colour = display_bilinear(tc);
     if (view.cfg.w > 0.0) {
         colour = overlay_edges(colour, tc.st, view.cfg.w);
     }

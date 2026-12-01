@@ -11,7 +11,9 @@ this file records the choices made while building, and the reasons for them.
 - **WebGPU via wgpu-native (v29)**, with Metal underneath on macOS. Compute
   kernels are WGSL. The API matches the web, so kernels stay portable.
 - **Dear ImGui (docking branch) through cimgui**, with the GLFW and WebGPU
-  backends. The UI can start, pause and reset long runs and show live progress.
+  backends. The three panels are docked; `imgui.ini` is tracked in git so the
+  chosen layout ships with the repo (`ui_backend_dockspace` builds a default
+  layout when the file has none). The UI can start, pause and reset long runs and show live progress.
   `ImTextureID` is a `WGPUTextureView`, so render targets are drawn straight
   from GPU memory with `igImage`. There is no readback.
 - **Zig 0.17.1 (latest stable, not nightly).** Packages live in the
@@ -24,13 +26,20 @@ this file records the choices made while building, and the reasons for them.
   repeat (use `@splat`), `std.fmt.bufPrintSentinel` (there is no `bufPrintZ`),
   and `std.math.atan` at comptime needs an `f64` argument.
 - `imgui_impl_wgpu.cpp` must be compiled as Objective-C++ **without** ARC.
+- cimgui's `docking_inter` commit `2a6a93f` is mislabelled: its generated
+  bindings have no docking API. Use `8c41f4d` with imgui `d88f238`.
 - cimgui's `"./imgui/imgui.h"` include needs imgui staged as a subdirectory.
   `build.zig` does this with `addWriteFiles().addCopyDirectory`.
 - Zig's C translation cannot represent `ImGuiIO`, because it holds a pointer to
   an opaque type. Read what you need from it through small `extern "C"` shims in
   `src/c/ui_backend.cpp` (for example `ui_backend_mouse()`).
 - wgpu automatic pipeline layouts drop bindings the entry point doesn't use.
-  A bind group must list only the bindings that entry point uses.
+  A bind group must list only the bindings that entry point uses. Pass
+  `.none` to `Gpu.bindGroup` for a declared but unused binding number.
+- WGSL fails to compile if any function refers to an undeclared global, even
+  an unused function. So `icosphere.wgsl` binds only the topology, and scalar
+  sampling (`field_bilinear`, `field_bicubic`) lives in `field_sampling.wgsl`
+  for shaders that declare `field`.
 - Use `std.mem.zeroInit` for every wgpu descriptor struct.
 - WGSL: don't use `fwidth` or other derivatives in non-uniform control flow.
   Edge overlays use distances in texels instead.
@@ -92,16 +101,63 @@ this file records the choices made while building, and the reasons for them.
   is exact.
 - Both views render into offscreen RGBA8 targets shown through ImGui. These
   targets also have CopySrc usage so `--capture DIR` can dump BMPs.
+- **Views draw a display buffer, not a simulation field.** Each simulation
+  colours its state into a packed-RGBA8 buffer laid out like any field, halos
+  included (halo texels map to the interior texel that owns their point). The
+  views just filter it bilinearly, so they know nothing about layers, and
+  categorical data (plate ids) is never interpolated before colouring.
+
+## Tectonic plates (`src/sim/plates.zig`, `src/shaders/plates_*.wgsl`)
+
+- **Determinism.** A run is a pure function of `Config` (seed, plate count,
+  warp, continent level, speed scale, Myr per iteration) and the iteration
+  count. Plate centres, weights, Euler poles, speeds, colours and buoyancy
+  ranks come from `std.Random.DefaultPrng(seed)` on the CPU. Noise on the GPU
+  is a hash of the integer lattice and the seed. Iterations per frame do not
+  change results. Verified by comparing captures from separate runs.
+- **Generation.** Additively weighted spherical Voronoi, owner = argmax of
+  `dot(p_warped, centre) + weight`, where `p_warped` is p displaced by fBm. The
+  weights give a mix of large and small plates. Continental crust is fBm above
+  `continent_level`, independent of plates, so continents can straddle them.
+- **State.** `plate` (u32 id) and `crust` (vec2: continental 0/1, age in Myr)
+  per texel, as a current copy and a keyframe copy, plus a boundary code.
+- **Motion: exact rotation from a keyframe.** Each iteration, each texel asks
+  every plate k where its material was at the keyframe (rotate by `-|ω_k| t`
+  about k's pole) and whether k owned that point then (nearest texel). No
+  per-step re-sampling, so sub-texel motion is never lost. Nearest re-sampling
+  only happens when the keyframe is renewed, which rounds each plate's motion
+  by up to half a texel; renewing only after the *slowest* plate has moved 6
+  texels keeps that bias to a few percent. (Renewing every couple of texels of
+  the fastest plate made slow plates stick or speed up.)
+- **Gaps (divergence)** stay unowned (`no_plate`, displayed as open rifts) until
+  the keyframe, when deterministic ping-pong dilation passes split them
+  between the plates either side, like a mid-ocean ridge. New crust is oceanic
+  with age 0. (Giving gaps to the plate that used to be there left detached
+  slivers.)
+- **Overlaps (convergence)** go to the plate with the higher per-plate buoyancy
+  rank; the other subducts. Continental crust from any claimant is kept on
+  the winner (accretion). Deciding per texel by crust type or age made
+  boundaries flip texel by texel (comb artefacts) and let continental
+  fragments plough through other plates as islands.
+- **Boundaries.** A texel is on a boundary if a point `boundary_width` texels
+  away along ±s/±t belongs to another plate. With v_rel the neighbour's
+  velocity minus ours and n the normal towards it: `|v_rel·n| <
+  transform_ratio·|v_rel|` is transform, otherwise the sign gives divergent
+  (> 0) or convergent (< 0). `classify` has a Zig mirror that is unit tested.
+- **Known limits (next steps):** Euler poles never change, so the most
+  buoyant plates slowly consume the others; no crust thickness or uplift yet;
+  sea-floor age is banded at keyframe intervals (gap crust starts at age 0 at
+  the keyframe); continental collisions do not yet stop or merge plates.
 
 ## Simulation plan (summary; see the README for details)
 
-1. **Topology test (current):** diagonal stripes rotated rigidly, 5 s
+1. **Topology test (`--rotation-test`):** diagonal stripes rotated rigidly, 5 s
    west→east, then 5 s north→south, alternating. It checks the maps, halos,
    seams and advection by eye. North→south rotates about the axis
    `(−sin yaw, cos yaw, 0)` so the motion is southward on the side facing the
    camera.
-2. **Milestone 1:** Voronoi tectonic plates with drift, and divergent,
-   convergent and transform boundaries.
+2. **Milestone 1 (current):** Voronoi tectonic plates with drift, and
+   divergent, convergent and transform boundaries.
 3. Two-tier climate: pressure systems, moisture advection, orographic
    precipitation, Coriolis.
 4. Erosion concentrated where precipitation meets relief, plus glaciers and
@@ -111,12 +167,9 @@ this file records the choices made while building, and the reasons for them.
 
 - `zig build test` covers the icosahedron and icosphere maths (round trips,
   frames vs finite differences, area, edge pairing, halo, net).
-- The rotation-test app builds and runs cleanly: `zig build run`. Flags:
-  - `--paused`
-  - `--frames N` (smoke tests)
-  - `--tile-size N`
-  - `--capture DIR --capture-every SECONDS` (BMP dumps of the globe and net
-    views)
-- Visual verification of the rotation test is still pending. Screen capture
-  needs macOS permission, which was just granted to the editor and needs an
-  app restart.
+- The app runs the plate simulation by default (`zig build run`); see the
+  README's Building section for flags. `--rotation-test` runs the topology
+  test, which has been verified visually: stripes move west→east, then
+  north→south, with no seams.
+- `zig build test` also covers plate generation (determinism, ranges),
+  keyframe timing and boundary classification.

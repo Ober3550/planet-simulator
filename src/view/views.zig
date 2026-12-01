@@ -88,11 +88,12 @@ pub const Views = struct {
     globe_uniforms: c.WGPUBuffer,
     net_uniforms: c.WGPUBuffer,
     net_vertices: c.WGPUBuffer,
-    /// [i] samples fields[i].
-    globe_groups: [2]c.WGPUBindGroup,
-    net_groups: [2]c.WGPUBindGroup,
+    globe_group: c.WGPUBindGroup,
+    net_group: c.WGPUBindGroup,
 
-    pub fn init(gpu: *Gpu, topology: c.WGPUBuffer, fields: [2]c.WGPUBuffer) Views {
+    /// `display` holds one packed RGBA8 colour per texel, halos included, laid
+    /// out like any icosphere field for the tile size in `topology`.
+    pub fn init(gpu: *Gpu, topology: c.WGPUBuffer, display: c.WGPUBuffer) Views {
         const net_attributes = [_]c.WGPUVertexAttribute{
             std.mem.zeroInit(c.WGPUVertexAttribute, .{ .format = c.WGPUVertexFormat_Float32x2, .offset = @offsetOf(icosphere.NetVertex, "pos"), .shaderLocation = 0 }),
             std.mem.zeroInit(c.WGPUVertexAttribute, .{ .format = c.WGPUVertexFormat_Float32x2, .offset = @offsetOf(icosphere.NetVertex, "st"), .shaderLocation = 1 }),
@@ -113,8 +114,8 @@ pub const Views = struct {
             .globe_uniforms = gpu.buffer("globe uniforms", c.WGPUBufferUsage_Uniform | c.WGPUBufferUsage_CopyDst, @sizeOf(GlobeUniforms)),
             .net_uniforms = gpu.buffer("net uniforms", c.WGPUBufferUsage_Uniform | c.WGPUBufferUsage_CopyDst, @sizeOf(NetUniforms)),
             .net_vertices = undefined,
-            .globe_groups = undefined,
-            .net_groups = undefined,
+            .globe_group = undefined,
+            .net_group = undefined,
         };
 
         const vertices = icosphere.netVertices();
@@ -125,18 +126,14 @@ pub const Views = struct {
         defer c.wgpuBindGroupLayoutRelease(globe_layout);
         const net_bind_layout = c.wgpuRenderPipelineGetBindGroupLayout(self.net_pipeline, 0);
         defer c.wgpuBindGroupLayoutRelease(net_bind_layout);
-        for (0..2) |i| {
-            self.globe_groups[i] = gpu.bindGroup(globe_layout, &.{ .{ .buffer = topology }, .{ .buffer = fields[i] }, .{ .buffer = self.globe_uniforms } });
-            self.net_groups[i] = gpu.bindGroup(net_bind_layout, &.{ .{ .buffer = topology }, .{ .buffer = fields[i] }, .{ .buffer = self.net_uniforms } });
-        }
+        self.globe_group = gpu.bindGroup(globe_layout, &.{ .{ .buffer = topology }, .{ .buffer = display }, .{ .buffer = self.globe_uniforms } });
+        self.net_group = gpu.bindGroup(net_bind_layout, &.{ .{ .buffer = topology }, .{ .buffer = display }, .{ .buffer = self.net_uniforms } });
         return self;
     }
 
     pub fn deinit(self: *Views) void {
-        for (0..2) |i| {
-            c.wgpuBindGroupRelease(self.globe_groups[i]);
-            c.wgpuBindGroupRelease(self.net_groups[i]);
-        }
+        c.wgpuBindGroupRelease(self.globe_group);
+        c.wgpuBindGroupRelease(self.net_group);
         c.wgpuBufferRelease(self.net_vertices);
         c.wgpuBufferRelease(self.net_uniforms);
         c.wgpuBufferRelease(self.globe_uniforms);
@@ -146,8 +143,8 @@ pub const Views = struct {
         self.globe.deinit();
     }
 
-    /// Records both views of fields[`current`].
-    pub fn render(self: *Views, gpu: *Gpu, encoder: c.WGPUCommandEncoder, current: u1, camera: Camera, shape: Shape, edge_width: f32) void {
+    /// Records both views of the display buffer.
+    pub fn render(self: *Views, gpu: *Gpu, encoder: c.WGPUCommandEncoder, camera: Camera, shape: Shape, edge_width: f32) void {
         const globe_u = camera.uniforms(self.globe.aspect(), shape, edge_width);
         c.wgpuQueueWriteBuffer(gpu.queue, self.globe_uniforms, 0, &globe_u, @sizeOf(GlobeUniforms));
         const net_u = netUniforms(self.net, edge_width);
@@ -155,14 +152,14 @@ pub const Views = struct {
 
         const globe_pass = self.globe.beginPass(encoder);
         c.wgpuRenderPassEncoderSetPipeline(globe_pass, self.globe_pipeline);
-        c.wgpuRenderPassEncoderSetBindGroup(globe_pass, 0, self.globe_groups[current], 0, null);
+        c.wgpuRenderPassEncoderSetBindGroup(globe_pass, 0, self.globe_group, 0, null);
         c.wgpuRenderPassEncoderDraw(globe_pass, 3, 1, 0, 0);
         c.wgpuRenderPassEncoderEnd(globe_pass);
         c.wgpuRenderPassEncoderRelease(globe_pass);
 
         const net_pass = self.net.beginPass(encoder);
         c.wgpuRenderPassEncoderSetPipeline(net_pass, self.net_pipeline);
-        c.wgpuRenderPassEncoderSetBindGroup(net_pass, 0, self.net_groups[current], 0, null);
+        c.wgpuRenderPassEncoderSetBindGroup(net_pass, 0, self.net_group, 0, null);
         c.wgpuRenderPassEncoderSetVertexBuffer(net_pass, 0, self.net_vertices, 0, c.wgpuBufferGetSize(self.net_vertices));
         c.wgpuRenderPassEncoderDraw(net_pass, 6 * icosphere.tile_count, 1, 0, 0);
         c.wgpuRenderPassEncoderEnd(net_pass);

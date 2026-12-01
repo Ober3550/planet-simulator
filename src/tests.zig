@@ -3,4 +3,5 @@
 test {
     _ = @import("topology/icosahedron.zig");
     _ = @import("topology/icosphere.zig");
+    _ = @import("sim/plates.zig");
 }

@@ -4,7 +4,7 @@ A native desktop app written in **Zig** that uses **WebGPU** (via wgpu-native) t
 
 The project deliberately trades generation speed for depth. A run may take hours, so the app is built around **watching it happen**: start, pause, scrub through checkpoints, and inspect any layer of the simulation live.
 
-> Status: pre-code. This document records the project's goals, its architecture and the research it draws on.
+> Status: Milestone 1 (Voronoi tectonic plates) is under way. This document records the project's goals, its architecture and the research it draws on; `docs/design-decisions.md` records how the code is built.
 
 ---
 
@@ -313,10 +313,13 @@ planet-simulator/
 Requires **Zig 0.17.1**. Only **macOS on Apple Silicon** is wired up so far. Other platforms need their wgpu-native release added to `build.zig.zon` and their GLFW sources added in `build.zig`.
 
 ```sh
-zig build run                          # launch the app
-zig build run -- --run                 # start stepping immediately
-zig build run -- --run --frames 300    # smoke test: quit after 300 frames, log step count
-zig build test                         # pure-Zig unit tests (topology math)
+zig build run                                         # tectonic plates: seed 1, 14 plates, 400 iterations
+zig build run -- --seed 42 --plates 20 --iterations 1000
+zig build run -- --myr-per-iteration 1 --paused       # 1 Myr per iteration, start paused
+zig build run -- --frames 300                         # smoke test: quit after 300 frames, log the run
+zig build run -- --capture out --capture-every 25     # save globe/net BMPs every 25 Myr
+zig build run -- --rotation-test                      # icosphere topology check (rotating stripes)
+zig build test                                        # pure-Zig unit tests (topology maths, plate generation)
 ```
 
 Dependencies are pinned in `build.zig.zon` and fetched by `zig build`:
@@ -325,23 +328,19 @@ Dependencies are pinned in `build.zig.zon` and fetched by `zig build`:
 |---|---|---|
 | wgpu-native | v29.0.1.1 (prebuilt static lib) | linked |
 | GLFW | 3.5.1 | compiled from source (Cocoa) |
-| Dear ImGui | docking @ `6d32174` (1.93) | compiled from source, with GLFW and WebGPU backends |
-| cimgui | `2a6a93f` (generated against the same ImGui commit) | compiled from source |
+| Dear ImGui | docking @ `d88f238` (1.93.1 WIP) | compiled from source, with GLFW and WebGPU backends |
+| cimgui | `8c41f4d` (docking, generated against the same ImGui commit) | compiled from source |
 
-The app currently runs a **placeholder kernel**, Gray-Scott reaction–diffusion. It exercises the same machinery the real stages will use:
-- float32 state in GPU textures, stepped by ping-pong compute dispatches;
-- several steps per frame, with live parameters;
-- a display texture drawn directly in the ImGui viewport.
-
-Voronoi plates (Milestone 1) replace it next.
+### Runs: seed and iteration count
+A plate run is fully determined by its **seed**, its generation settings (plate count, warp, continent level, speed scale, Myr per iteration) and the **number of iterations** run. The same inputs always produce the same world, independent of how many iterations are run per frame. The app stops when it reaches the iteration count; raising the count continues the same run.
 
 ---
 
 ## Open questions
 - Equal-area or simple gnomonic barycentric mapping for the icosphere tiles?
 - Should tiles carry "gutter" texels so small stencils avoid seam lookups?
-- Default plate count and warp strength?
-- Advect plate ownership each step, or recompute it from rotated seeds plus accumulated crust?
+- Default plate count and warp strength? (Currently 14 plates, warp 0.3.)
+- ~~Advect plate ownership each step, or recompute it from rotated seeds plus accumulated crust?~~ Neither: plates are rotated exactly from a periodically renewed keyframe (see `docs/design-decisions.md`).
 - Single-layer or two-layer shallow-water atmosphere for Tier 2?
 - Model seasons (axial tilt) from the start, or add them with ice-age cycles?
 - Flow accumulation on the GPU: atomics-based, or iterative multi-pass?

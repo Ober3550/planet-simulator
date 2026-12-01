@@ -159,24 +159,30 @@ pub const Gpu = struct {
     pub const Binding = union(enum) {
         buffer: c.WGPUBuffer,
         texture: c.WGPUTextureView,
+        /// A binding the entry point doesn't use (automatic layouts drop those).
+        none,
     };
 
-    /// Bind group 0 for `layout`; entry i goes to binding i.
+    /// Bind group 0 for `layout`; entry i goes to binding i. `.none` entries are skipped.
     pub fn bindGroup(self: *Gpu, layout: c.WGPUBindGroupLayout, bindings: []const Binding) c.WGPUBindGroup {
-        var entries: [8]c.WGPUBindGroupEntry = undefined;
+        var entries: [12]c.WGPUBindGroupEntry = undefined;
+        var count: usize = 0;
         for (bindings, 0..) |b, i| {
-            entries[i] = switch (b) {
+            const binding: u32 = @intCast(i);
+            entries[count] = switch (b) {
                 .buffer => |buf| std.mem.zeroInit(c.WGPUBindGroupEntry, .{
-                    .binding = @as(u32, @intCast(i)),
+                    .binding = binding,
                     .buffer = buf,
                     .size = c.wgpuBufferGetSize(buf),
                 }),
-                .texture => |view| std.mem.zeroInit(c.WGPUBindGroupEntry, .{ .binding = @as(u32, @intCast(i)), .textureView = view }),
+                .texture => |view| std.mem.zeroInit(c.WGPUBindGroupEntry, .{ .binding = binding, .textureView = view }),
+                .none => continue,
             };
+            count += 1;
         }
         return c.wgpuDeviceCreateBindGroup(self.device, &std.mem.zeroInit(c.WGPUBindGroupDescriptor, .{
             .layout = layout,
-            .entryCount = bindings.len,
+            .entryCount = count,
             .entries = &entries,
         }));
     }
@@ -192,6 +198,18 @@ pub const Gpu = struct {
         }));
     }
 };
+
+/// Workgroup size (x and y) used by every per-texel compute kernel.
+pub const tile_workgroup = 8;
+
+/// Dispatches `pipeline` over an `extent`×`extent` grid on each of the 10
+/// icosphere tiles (global_invocation_id.z is the tile).
+pub fn dispatchTiles(pass: c.WGPUComputePassEncoder, pipeline: c.WGPUComputePipeline, group: c.WGPUBindGroup, extent: u32) void {
+    c.wgpuComputePassEncoderSetPipeline(pass, pipeline);
+    c.wgpuComputePassEncoderSetBindGroup(pass, 0, group, 0, null);
+    const groups = (extent + tile_workgroup - 1) / tile_workgroup;
+    c.wgpuComputePassEncoderDispatchWorkgroups(pass, groups, groups, 10);
+}
 
 pub fn sv(s: []const u8) c.WGPUStringView {
     return .{ .data = s.ptr, .length = s.len };

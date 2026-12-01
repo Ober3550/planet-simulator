@@ -8,14 +8,14 @@
 
 const std = @import("std");
 const c = @import("c");
-const Gpu = @import("../gpu.zig").Gpu;
+const gpu_mod = @import("../gpu.zig");
+const Gpu = gpu_mod.Gpu;
 const icosphere = @import("../topology/icosphere.zig");
 
 pub const halo = 2; // bicubic sampling needs a 2-texel halo
-const workgroup = 8;
 pub const phase_seconds = 5.0;
 
-const shader_common = @embedFile("../shaders/icosphere.wgsl") ++ @embedFile("../shaders/sim_params.wgsl");
+const shader_common = @embedFile("../shaders/icosphere.wgsl") ++ @embedFile("../shaders/field_sampling.wgsl") ++ @embedFile("../shaders/sim_params.wgsl");
 
 /// Must match `Params` in sim_params.wgsl.
 pub const Params = extern struct {
@@ -34,6 +34,11 @@ pub const RotationTest = struct {
     topology: c.WGPUBuffer,
     params_buffer: c.WGPUBuffer,
     fields: [2]c.WGPUBuffer,
+    /// Packed RGBA8 per texel (halos included), drawn by the views.
+    display: c.WGPUBuffer,
+    display_pipeline: c.WGPUComputePipeline,
+    /// display_groups[i] colours fields[i].
+    display_groups: [2]c.WGPUBindGroup,
     init_pipeline: c.WGPUComputePipeline,
     halo_pipeline: c.WGPUComputePipeline,
     advect_pipeline: c.WGPUComputePipeline,
@@ -61,6 +66,9 @@ pub const RotationTest = struct {
                 gpu.buffer("field A", c.WGPUBufferUsage_Storage | c.WGPUBufferUsage_CopyDst, field_bytes),
                 gpu.buffer("field B", c.WGPUBufferUsage_Storage | c.WGPUBufferUsage_CopyDst, field_bytes),
             },
+            .display = gpu.buffer("rotation display", c.WGPUBufferUsage_Storage, field_bytes),
+            .display_pipeline = gpu.computePipeline("rotation display", @embedFile("../shaders/icosphere.wgsl") ++ @embedFile("../shaders/rotation_display.wgsl")),
+            .display_groups = undefined,
             .init_pipeline = gpu.computePipeline("stripes init", shader_common ++ @embedFile("../shaders/stripes_init.wgsl")),
             .halo_pipeline = gpu.computePipeline("halo fill", shader_common ++ @embedFile("../shaders/halo_fill.wgsl")),
             .advect_pipeline = gpu.computePipeline("advect", shader_common ++ @embedFile("../shaders/advect.wgsl")),
@@ -76,9 +84,12 @@ pub const RotationTest = struct {
         defer c.wgpuBindGroupLayoutRelease(halo_layout);
         const advect_layout = c.wgpuComputePipelineGetBindGroupLayout(self.advect_pipeline, 0);
         defer c.wgpuBindGroupLayoutRelease(advect_layout);
+        const display_layout = c.wgpuComputePipelineGetBindGroupLayout(self.display_pipeline, 0);
+        defer c.wgpuBindGroupLayoutRelease(display_layout);
 
         self.init_group = gpu.bindGroup(init_layout, &.{ .{ .buffer = self.topology }, .{ .buffer = self.fields[0] }, .{ .buffer = self.params_buffer } });
         for (0..2) |i| {
+            self.display_groups[i] = gpu.bindGroup(display_layout, &.{ .{ .buffer = self.topology }, .{ .buffer = self.fields[i] }, .{ .buffer = self.display } });
             self.halo_groups[i] = gpu.bindGroup(halo_layout, &.{ .{ .buffer = self.topology }, .{ .buffer = self.fields[i] } });
             self.advect_groups[i] = gpu.bindGroup(advect_layout, &.{
                 .{ .buffer = self.topology },
@@ -94,9 +105,12 @@ pub const RotationTest = struct {
         c.wgpuBindGroupRelease(self.init_group);
         for (0..2) |i| {
             c.wgpuBindGroupRelease(self.halo_groups[i]);
+            c.wgpuBindGroupRelease(self.display_groups[i]);
             c.wgpuBindGroupRelease(self.advect_groups[i]);
             c.wgpuBufferRelease(self.fields[i]);
         }
+        c.wgpuComputePipelineRelease(self.display_pipeline);
+        c.wgpuBufferRelease(self.display);
         c.wgpuComputePipelineRelease(self.init_pipeline);
         c.wgpuComputePipelineRelease(self.halo_pipeline);
         c.wgpuComputePipelineRelease(self.advect_pipeline);
@@ -129,6 +143,7 @@ pub const RotationTest = struct {
         defer c.wgpuComputePassEncoderRelease(pass);
         self.dispatch(pass, self.init_pipeline, self.init_group, self.n);
         self.dispatch(pass, self.halo_pipeline, self.halo_groups[0], self.n + 2 * halo);
+        self.dispatch(pass, self.display_pipeline, self.display_groups[0], self.n + 2 * halo);
         c.wgpuComputePassEncoderEnd(pass);
     }
 
@@ -148,6 +163,7 @@ pub const RotationTest = struct {
         self.dispatch(pass, self.advect_pipeline, self.advect_groups[self.current], self.n);
         self.current = 1 - self.current;
         self.dispatch(pass, self.halo_pipeline, self.halo_groups[self.current], self.n + 2 * halo);
+        self.dispatch(pass, self.display_pipeline, self.display_groups[self.current], self.n + 2 * halo);
         c.wgpuComputePassEncoderEnd(pass);
 
         self.steps += 1;
@@ -155,9 +171,6 @@ pub const RotationTest = struct {
     }
 
     fn dispatch(_: *RotationTest, pass: c.WGPUComputePassEncoder, pipeline: c.WGPUComputePipeline, group: c.WGPUBindGroup, extent: u32) void {
-        c.wgpuComputePassEncoderSetPipeline(pass, pipeline);
-        c.wgpuComputePassEncoderSetBindGroup(pass, 0, group, 0, null);
-        const groups = (extent + workgroup - 1) / workgroup;
-        c.wgpuComputePassEncoderDispatchWorkgroups(pass, groups, groups, icosphere.tile_count);
+        gpu_mod.dispatchTiles(pass, pipeline, group, extent);
     }
 };

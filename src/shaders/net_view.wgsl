@@ -28,7 +28,7 @@ fn vs(in: VsIn) -> VsOut {
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4f {
     let tc = TileCoord(in.tile, in.st);
-    var colour = field_colour(field_bilinear(tc, true));
+    var colour = display_bilinear(tc);
     if (view.cfg.x > 0.0) {
         colour = overlay_edges(colour, in.st, view.cfg.x);
     }

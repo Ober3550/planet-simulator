@@ -1,11 +1,26 @@
-// Shared colouring for the globe and net views.
+// Shared sampling for the globe and net views.
+//
+// Views draw a `display` buffer: one packed RGBA8 colour per texel, laid out like
+// any icosphere field (tiles with halos). Each simulation fills it, halo
+// included, so the viewers know nothing about what the colours mean.
 
-@group(0) @binding(1) var<storage, read> field: array<f32>;
+@group(0) @binding(1) var<storage, read> display: array<u32>;
 
-fn field_colour(v: f32) -> vec3f {
-    let low = vec3f(0.06, 0.22, 0.34);
-    let high = vec3f(0.94, 0.78, 0.46);
-    return mix(low, high, v);
+fn display_load(tile: u32, xy: vec2i) -> vec3f {
+    let lo = -grid_halo();
+    let hi = grid_n() - 1 + grid_halo();
+    return unpack4x8unorm(display[field_index(tile, clamp(xy, vec2i(lo), vec2i(hi)))]).rgb;
+}
+
+fn display_bilinear(tc: TileCoord) -> vec3f {
+    let x = tc.st * f32(grid_n()) - 0.5;
+    let base = vec2i(floor(x));
+    let f = x - floor(x);
+    let a = display_load(tc.tile, base);
+    let b = display_load(tc.tile, base + vec2i(1, 0));
+    let c = display_load(tc.tile, base + vec2i(0, 1));
+    let d = display_load(tc.tile, base + vec2i(1, 1));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
 // Draws tile edges (white) and each tile's internal diagonal (faint) over `colour`.
