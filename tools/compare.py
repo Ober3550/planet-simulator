@@ -242,6 +242,108 @@ CRUST_EARTH = {
 # ── Images ───────────────────────────────────────────────────────────────────
 
 
+def lake_labels(mask, wrap_x=False):
+    """8-connected components of a 2D mask (union-find); -1 outside it."""
+    H, W = mask.shape
+    lab = -np.ones((H, W), np.int64)
+    parent = []
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for y, x in zip(*np.nonzero(mask)):
+        ns = []
+        for dy, dx in ((-1, -1), (-1, 0), (-1, 1), (0, -1)):
+            yy, xx = y + dy, (x + dx) % W if wrap_x else x + dx
+            if 0 <= yy < H and 0 <= xx < W and lab[yy, xx] >= 0:
+                ns.append(find(lab[yy, xx]))
+        if ns:
+            r = min(ns)
+            lab[y, x] = r
+            for q in ns:
+                parent[q] = r
+        else:
+            lab[y, x] = len(parent)
+            parent.append(len(parent))
+    if wrap_x:
+        for y in range(H):
+            for yy in (y - 1, y, y + 1):
+                if 0 <= yy < H and lab[y, 0] >= 0 and lab[yy, W - 1] >= 0:
+                    a, b = find(lab[y, 0]), find(lab[yy, W - 1])
+                    parent[max(a, b)] = min(a, b)
+    m = lab >= 0
+    lab[m] = [find(v) for v in lab[m]]
+    return lab
+
+
+def lake_inventory(labels, area, land_area):
+    """Count and size classes (km²) of labelled lakes."""
+    m = labels >= 0
+    if not m.any():
+        return {"lakes": 0, "lake area % of land": 0.0, ">= 1000 km2": 0, ">= 10^4 km2": 0, ">= 10^5 km2": 0, "largest (10^3 km2)": 0.0}
+    _, inv = np.unique(labels[m], return_inverse=True)
+    sizes = np.bincount(inv, weights=area[m])
+    return {
+        "lakes": int(len(sizes)),
+        "lake area % of land": float(100 * sizes.sum() / land_area),
+        ">= 1000 km2": int(np.sum(sizes >= 1e3)),
+        ">= 10^4 km2": int(np.sum(sizes >= 1e4)),
+        ">= 10^5 km2": int(np.sum(sizes >= 1e5)),
+        "largest (10^3 km2)": float(sizes.max() / 1e3),
+    }
+
+
+def earth_filled_lakes(z, lat, depth_m):
+    """Earth's DEM with every depression filled to its spill point (priority
+    flood from the coast; land below 0 m counts as sea, as in the simulator),
+    so its "lakes" are what the simulator's no-evaporation fill would make on
+    Earth's terrain. Land within 60° of the equator (no ice sheets)."""
+    import heapq
+    H, W = z.shape
+    sea = z <= 0
+    done = sea.copy()
+    fill = np.where(sea, 0.0, z)
+    coast = np.zeros_like(sea)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            coast |= np.roll(np.roll(sea, dy, 0), dx, 1)
+    coast &= ~sea
+    pq = [(float(z[y, x]), int(y), int(x)) for y, x in zip(*np.nonzero(coast))]
+    done |= coast
+    heapq.heapify(pq)
+    while pq:
+        f, y, x = heapq.heappop(pq)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                yy, xx = y + dy, (x + dx) % W
+                if 0 <= yy < H and not done[yy, xx]:
+                    done[yy, xx] = True
+                    v = max(float(z[yy, xx]), f)
+                    fill[yy, xx] = v
+                    heapq.heappush(pq, (v, yy, xx))
+    cell_km = 6371.0 * np.radians(180.0 / H)
+    area = cell_km * cell_km * np.cos(np.radians(lat))
+    land = ~sea & (np.abs(lat) < 60)
+    return lake_inventory(lake_labels(land & (fill - z >= depth_m), wrap_x=True), area, area[land].sum())
+
+
+def our_lakes(meta, h, water, depth_m):
+    """Lakes per tile (a lake crossing a tile edge counts once per tile)."""
+    tk = meta["texel_km"]
+    land = h > 0
+    labels = np.full(h.shape, -1, np.int64)
+    offset = 0
+    for t in range(h.shape[0]):
+        lab = lake_labels(land[t] & (water[t] < 1e8) & (water[t] - h[t] >= depth_m))
+        lab[lab >= 0] += offset
+        offset = max(offset, int(lab.max()) + 1)
+        labels[t] = lab
+    return lake_inventory(labels, np.full(h.shape, tk * tk), land.sum() * tk * tk)
+
+
 def stretched_grey(h):
     k = GREY_KNEE_M
     g = np.where(
@@ -345,12 +447,20 @@ def main():
 
     land = h > 0
     if water is not None and flow is not None and land.any():
-        lakes = ((water - h) >= 5) & (water < 1e8) & land
-        measures["lakes % of land"] = float(100 * lakes.sum() / land.sum())
+        # Lakes: water at least 5 m over the bed. "Earth, filled" is Earth's
+        # terrain under the same rule (every depression full to its spill
+        # point, no evaporation); real lakes are far fewer (HydroLAKES).
+        ol = our_lakes(meta, h, water, 5.0)
+        el = earth_filled_lakes(z, lat, 5.0)
+        measures["lakes"] = ol
+        measures["earth filled lakes"] = el
         print()
-        print("ours only (Earth: lakes cover ~2–4% of non-glaciated land)")
-        print(f"  lakes: {100 * lakes.sum() / land.sum():.1f}% of land;"
-              f" undrained land: {100 * ((water >= 1e8) & land).sum() / land.sum():.2f}%;"
+        print(f"| {'lakes (>= 5 m deep)':<26} | {'Earth, filled':>13} | {'ours':>8} |")
+        print(f"|{'-' * 28}|{'-' * 14}:|{'-' * 9}:|")
+        for key in ol:
+            print(f"| {key:<26} | {el[key]:>13.1f} | {ol[key]:>8.1f} |")
+        print("  real lakes (HydroLAKES, natural, >= 10 ha): 1.8% of land, ~59% of that area in lakes > 100 km²")
+        print(f"  undrained land: {100 * ((water >= 1e8) & land).sum() / land.sum():.2f}%;"
               f" largest drainage: {flow[land].max() * meta['texel_km'] ** 2 / 1e6:.2f} M km²")
 
     out = args.out or args.dump + "_compare"
