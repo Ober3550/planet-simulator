@@ -12,6 +12,7 @@
 @group(0) @binding(6) var<storage, read_write> flow: array<u32>;
 @group(0) @binding(7) var<storage, read_write> delta: array<f32>;
 @group(0) @binding(8) var<storage, read_write> delta_thick: array<f32>;
+@group(0) @binding(9) var<storage, read> sediment: array<f32>;
 
 fn roughness(p: vec3f, base: f32) -> f32 {
     if (is_sea(base)) {
@@ -38,7 +39,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     c.w = roughness(p, crust_elevation(c));
     crust[i] = c;
 
-    let h = surface_elevation(c);
+    let h = surface_elevation(c, sediment[i]);
     height[i] = h;
     delta[i] = 0.0;
     delta_thick[i] = 0.0;

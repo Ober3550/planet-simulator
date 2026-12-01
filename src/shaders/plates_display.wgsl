@@ -8,6 +8,7 @@
 @group(0) @binding(5) var<storage, read> boundary: array<u32>;
 @group(0) @binding(6) var<storage, read_write> display: array<u32>;
 @group(0) @binding(7) var<storage, read> cdf: array<f32>; // equalised grey scale (height_cdf.wgsl)
+@group(0) @binding(8) var<storage, read> cur_sediment: array<f32>;
 
 // Plate speed in cm/yr (1 km/Myr = 1 mm/yr).
 fn speed_cm_per_yr(v: vec3f) -> f32 {
@@ -63,10 +64,10 @@ fn arrow_mask(tile: u32, st: vec2f, q: vec3f) -> f32 {
     return 1.0 - smoothstep(0.5 * width, width, dist);
 }
 
-fn layer_colour(k: u32, crust: vec4f, p: vec3f) -> vec3f {
+fn layer_colour(k: u32, crust: vec4f, sediment: f32, p: vec3f) -> vec3f {
     let continental = crust.x > 0.5;
     if (params.layer == 4u) { // height: black (low) to white (high)
-        let z = surface_elevation(crust);
+        let z = surface_elevation(crust, sediment);
         let hc = hist_coord(z);
         let b = u32(hc.x);
         let equalised = mix(cdf[b], cdf[b + 1u], hc.y);
@@ -135,7 +136,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
 
     let k = cur_plate[src];
-    var colour = layer_colour(k, cur_crust[src], q);
+    var colour = layer_colour(k, cur_crust[src], cur_sediment[src], q);
     let b = boundary[src];
     if ((params.flags & 1u) != 0u && b != boundary_none) {
         colour = boundary_colour(b);

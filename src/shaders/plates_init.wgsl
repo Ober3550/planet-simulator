@@ -10,6 +10,7 @@
 
 @group(0) @binding(3) var<storage, read_write> key_plate: array<u32>;
 @group(0) @binding(4) var<storage, read_write> key_crust: array<vec4f>; // see plates_common.wgsl
+@group(0) @binding(5) var<storage, read_write> key_sediment: array<f32>; // m (relief.wgsl)
 
 const margin_edge_km = 24.0;
 const margin_width_km = 150.0;
@@ -81,4 +82,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let i = field_index(id.z, xy);
     key_plate[i] = best;
     key_crust[i] = vec4f(continental, age, thickness, 0.0);
+    // Sea floor starts with the pelagic sediment its age has collected;
+    // continents start bare (their sediment comes with river deposition).
+    key_sediment[i] = select(pelagic_sediment(age), 0.0, continental > 0.5);
 }

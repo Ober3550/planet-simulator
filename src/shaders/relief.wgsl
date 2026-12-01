@@ -18,17 +18,54 @@ fn crust_elevation(crust: vec4f) -> f32 {
     // the ridge, + 0.365 km·√age to 20 Myr, then levelling off towards
     // 5.65 km. Thickened oceanic crust (volcanic arcs, plateaus) rises
     // isostatically.
-    let age = max(crust.y, 0.0);
-    var depth = 2600.0 + 365.0 * sqrt(age);
-    if (age > 20.0) {
-        depth = 5651.0 - 2473.0 * exp(-0.0278 * age);
-    }
-    return -depth + (crust.z - oceanic_ref_km) * 1000.0 * isostasy;
+    return -basement_depth(crust.y) + (crust.z - oceanic_ref_km) * 1000.0 * isostasy;
 }
 
-// The surface: the crust's isostatic elevation plus the terrain offset it carries.
-fn surface_elevation(crust: vec4f) -> f32 {
-    return crust_elevation(crust) + crust.w;
+// GDH1 depth (m) of sediment-free sea floor of the given age (Myr).
+fn basement_depth(age_myr: f32) -> f32 {
+    let age = max(age_myr, 0.0);
+    if (age > 20.0) {
+        return 5651.0 - 2473.0 * exp(-0.0278 * age);
+    }
+    return 2600.0 + 365.0 * sqrt(age);
+}
+
+// ── Sediment ─────────────────────────────────────────────────────────────────
+// Sediment thickness (m) is a field of its own, carried with the plates
+// (Plates: key_sediment, cur_sediment). For now its only source is pelagic
+// settling on oceanic crust: carbonate ooze at ~10 m/Myr where the sea floor is
+// above the carbonate compensation depth (CCD, ~4.5 km; below it carbonate
+// dissolves), red clay at ~1 m/Myr below it. Old abyssal floor so collects a
+// few hundred metres, as on Earth. River (E2) and coastal (E2b) sediment will
+// feed the same field.
+const ccd_m = 4500.0;
+const carbonate_m_per_myr = 10.0;
+const clay_m_per_myr = 1.0;
+// Sediment (ρ ≈ 2.0) replacing water over mantle (ρ 3.3) raises the surface by
+// (ρm − ρs) / (ρm − ρw) ≈ 0.55 of its thickness once isostasy settles.
+const sediment_uplift = 0.55;
+
+fn pelagic_rate(depth_m: f32) -> f32 {
+    return mix(carbonate_m_per_myr, clay_m_per_myr, smoothstep(ccd_m - 250.0, ccd_m + 250.0, depth_m));
+}
+
+// Pelagic sediment (m) collected by sea floor of the given age: the rate
+// integrated along the floor's subsidence (midpoint rule, 16 steps).
+fn pelagic_sediment(age_myr: f32) -> f32 {
+    let age = max(age_myr, 0.0);
+    let da = age / 16.0;
+    var s = 0.0;
+    for (var j = 0; j < 16; j++) {
+        let a = (f32(j) + 0.5) * da;
+        s += pelagic_rate(basement_depth(a) - sediment_uplift * s) * da;
+    }
+    return s;
+}
+
+// The surface: the crust's isostatic elevation, the terrain offset it
+// carries, and the sediment on it.
+fn surface_elevation(crust: vec4f, sediment_m: f32) -> f32 {
+    return crust_elevation(crust) + crust.w + sediment_uplift * sediment_m;
 }
 
 // ── Heightmap grey scales ────────────────────────────────────────────────────

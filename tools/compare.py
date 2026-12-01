@@ -96,7 +96,8 @@ def load_dump(path):
     start = None
     if os.path.exists(path + ".start.crust"):
         start = np.fromfile(path + ".start.crust", dtype=np.float32).reshape(tiles, pitch, pitch, 4)[:, halo : halo + n, halo : halo + n]
-    return meta, height, water, flow, crust, start
+    sediment = field(".sediment", np.float32) if os.path.exists(path + ".sediment") else None
+    return meta, height, water, flow, crust, start, sediment
 
 
 def tile_mosaic(meta, a):
@@ -201,8 +202,9 @@ def our_measures(meta, h):
     return slope[land], np.ones(int(land.sum())), rel[inland], np.ones(int(inland.sum()))
 
 
-def crust_measures(crust, start):
-    """Continental area and volume (now, at the start) and sea-floor age."""
+def crust_measures(crust, start, sediment=None):
+    """Continental area and volume (now, at the start), sea-floor age and
+    sediment."""
     cont = crust[..., 0] > 0.5
     ocean_age = crust[..., 1][~cont]
     m = {
@@ -212,6 +214,10 @@ def crust_measures(crust, start):
         "sea-floor age p90 Myr": float(np.percentile(ocean_age, 90)),
         "continental crust mean km": float(crust[..., 2][cont].mean()),
     }
+    if sediment is not None:
+        sed = sediment[~cont]
+        m["sea-floor sediment mean m"] = float(sed.mean())
+        m["sea-floor sediment p90 m"] = float(np.percentile(sed, 90))
     if start is not None:
         scont = start[..., 0] > 0.5
         m["continental % at start"] = 100 * scont.mean()
@@ -228,6 +234,8 @@ CRUST_EARTH = {
     "sea-floor age p50 Myr": "",
     "sea-floor age p90 Myr": "",
     "continental crust mean km": "~35–40",
+    "sea-floor sediment mean m": "100s (abyssal); km on margins",
+    "sea-floor sediment p90 m": "",
 }
 
 
@@ -300,7 +308,7 @@ def main():
     ap.add_argument("--out", help="output directory (default FILE_compare)")
     args = ap.parse_args()
 
-    meta, h, water, flow, crust, start = load_dump(args.dump)
+    meta, h, water, flow, crust, start, sediment = load_dump(args.dump)
     z, lat = load_earth()
     ez, ew, eslope, eslope_w, erel, erel_w, earth_km = earth_measures(z, lat, meta["texel_km"])
     oslope, oslope_w, orel, orel_w = our_measures(meta, h)
@@ -327,7 +335,7 @@ def main():
     measures = {"meta": meta, "earth": earth, "ours": ours,
                 "hypsometry distance m": hyps, "land hypsometry distance m": land_hyps, "land slope distance m/km": slope_d}
     if crust is not None:
-        cm = crust_measures(crust, start)
+        cm = crust_measures(crust, start, sediment)
         measures["crust"] = cm
         print()
         print(f"| {'crust (ours)':<26} | {'ours':>8} | Earth reference |")

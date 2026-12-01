@@ -164,6 +164,13 @@ hypsometry distance fell from 1218 m to 992 m. Inland relief is now measured
 by `compare.py`: Earth 333 m at the median by its definition (the 465 m above
 came from an earlier ad hoc version), ours 143 m.
 
+Since then: T2 (old sea floor subducts first), T5a (continents placed by
+plate, with oceanic plates) and E2a (pelagic sediment, carried with the
+plates) are done. Hypsometry distance on the default sphere is 658 m (from
+1218 m before T1); 86% of what remains is ocean depth, mostly the missing
+continental slopes, rises and submerged continental crust. See the two plans
+for each step's numbers.
+
 ## 5. Next steps
 
 Two plans, tectonics first, because erosion only reshapes the relief

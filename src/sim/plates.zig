@@ -413,6 +413,10 @@ pub const Plates = struct {
     key_crust: c.WGPUBuffer,
     cur_plate: c.WGPUBuffer,
     cur_crust: c.WGPUBuffer,
+    /// Sediment thickness (m) per texel, carried with the plates like the
+    /// crust: keyframe and current state (see relief.wgsl, "Sediment").
+    key_sediment: c.WGPUBuffer,
+    cur_sediment: c.WGPUBuffer,
     boundary: c.WGPUBuffer,
     /// Per culling block: plates owning keyframe texels in it, and plates that
     /// can reach it before the next keyframe (64-bit masks).
@@ -480,6 +484,8 @@ pub const Plates = struct {
             .key_crust = gpu.buffer("key crust", storage, texels * 16),
             .cur_plate = gpu.buffer("plate", storage, texels * 4),
             .cur_crust = gpu.buffer("crust", storage, texels * 16),
+            .key_sediment = gpu.buffer("key sediment", storage, texels * 4),
+            .cur_sediment = gpu.buffer("sediment", storage, texels * 4),
             .boundary = gpu.buffer("boundary", storage, texels * 4),
             .presence = gpu.buffer("plate presence", storage, blocks * 8),
             .reach = gpu.buffer("plate reach", storage, blocks * 8),
@@ -517,18 +523,19 @@ pub const Plates = struct {
         }
 
         const common = [_]Gpu.Binding{ .{ .buffer = self.topology }, .{ .buffer = self.params_buffer }, .{ .buffer = self.plates_buffer } };
-        self.init_group = makeGroup(gpu, self.init_pipeline, &(common ++ [_]Gpu.Binding{ .{ .buffer = self.key_plate }, .{ .buffer = self.key_crust } }));
+        self.init_group = makeGroup(gpu, self.init_pipeline, &(common ++ [_]Gpu.Binding{ .{ .buffer = self.key_plate }, .{ .buffer = self.key_crust }, .{ .buffer = self.key_sediment } }));
         self.move_group = makeGroup(gpu, self.move_pipeline, &(common ++ [_]Gpu.Binding{
             .{ .buffer = self.key_plate }, .{ .buffer = self.key_crust }, .{ .buffer = self.cur_plate }, .{ .buffer = self.cur_crust },
-            .{ .buffer = self.reach },
+            .{ .buffer = self.reach },        .{ .buffer = self.key_sediment }, .{ .buffer = self.cur_sediment },
         }));
         self.presence_group = makeGroup(gpu, self.presence_pipeline, &.{ .{ .buffer = self.topology }, .none, .none, .{ .buffer = self.key_plate }, .{ .buffer = self.presence } });
         self.reach_group = makeGroup(gpu, self.reach_pipeline, &.{ .{ .buffer = self.topology }, .{ .buffer = self.params_buffer }, .none, .{ .buffer = self.presence }, .{ .buffer = self.reach } });
         self.boundary_group = makeGroup(gpu, self.boundary_pipeline, &(common ++ [_]Gpu.Binding{ .{ .buffer = self.cur_plate }, .{ .buffer = self.boundary } }));
         self.display_group = makeGroup(gpu, self.display_pipeline, &(common ++ [_]Gpu.Binding{
             .{ .buffer = self.cur_plate }, .{ .buffer = self.cur_crust }, .{ .buffer = self.boundary }, .{ .buffer = self.display }, .{ .buffer = self.cdf },
+            .{ .buffer = self.cur_sediment },
         }));
-        self.hist_group = makeGroup(gpu, self.hist_pipeline, &.{ .{ .buffer = self.topology }, .none, .none, .{ .buffer = self.cur_crust }, .{ .buffer = self.hist } });
+        self.hist_group = makeGroup(gpu, self.hist_pipeline, &.{ .{ .buffer = self.topology }, .none, .none, .{ .buffer = self.cur_crust }, .{ .buffer = self.hist }, .{ .buffer = self.cur_sediment } });
         self.cdf_group = makeGroup(gpu, self.cdf_pipeline, &.{ .{ .buffer = self.hist }, .{ .buffer = self.cdf } });
         self.count_group = makeGroup(gpu, self.count_pipeline, &.{ .{ .buffer = self.topology }, .none, .none, .{ .buffer = self.key_plate }, .{ .buffer = self.key_crust }, .{ .buffer = self.hist } });
         self.continent_hist_group = makeGroup(gpu, self.continent_hist_pipeline, &.{ .{ .buffer = self.topology }, .{ .buffer = self.params_buffer }, .{ .buffer = self.plates_buffer }, .{ .buffer = self.hist }, .{ .buffer = self.key_plate } });
@@ -561,12 +568,12 @@ pub const Plates = struct {
         for ([_]c.WGPUBuffer{ self.presence, self.reach }) |b| c.wgpuBufferRelease(b);
         for ([_]c.WGPUBindGroup{ self.init_group, self.move_group, self.boundary_group, self.display_group, self.fill_groups[0], self.fill_groups[1] }) |g| c.wgpuBindGroupRelease(g);
         for ([_]c.WGPUComputePipeline{ self.init_pipeline, self.move_pipeline, self.boundary_pipeline, self.display_pipeline, self.fill_pipeline }) |p| c.wgpuComputePipelineRelease(p);
-        for ([_]c.WGPUBuffer{ self.display, self.boundary, self.cur_crust, self.cur_plate, self.key_crust, self.key_plate, self.plates_buffer, self.params_buffer, self.topology }) |b| c.wgpuBufferRelease(b);
+        for ([_]c.WGPUBuffer{ self.display, self.boundary, self.cur_crust, self.cur_plate, self.key_crust, self.key_plate, self.key_sediment, self.cur_sediment, self.plates_buffer, self.params_buffer, self.topology }) |b| c.wgpuBufferRelease(b);
     }
 
     pub fn fieldBytes(self: *const Plates) u64 {
         var total: u64 = 0;
-        for ([_]c.WGPUBuffer{ self.key_plate, self.key_crust, self.cur_plate, self.cur_crust, self.boundary, self.display }) |b| total += c.wgpuBufferGetSize(b);
+        for ([_]c.WGPUBuffer{ self.key_plate, self.key_crust, self.cur_plate, self.cur_crust, self.key_sediment, self.cur_sediment, self.boundary, self.display }) |b| total += c.wgpuBufferGetSize(b);
         return total;
     }
 
@@ -768,6 +775,7 @@ pub const Plates = struct {
             if (keyframe) {
                 c.wgpuCommandEncoderCopyBufferToBuffer(encoder, self.cur_plate, 0, self.key_plate, 0, c.wgpuBufferGetSize(self.cur_plate));
                 c.wgpuCommandEncoderCopyBufferToBuffer(encoder, self.cur_crust, 0, self.key_crust, 0, c.wgpuBufferGetSize(self.cur_crust));
+                c.wgpuCommandEncoderCopyBufferToBuffer(encoder, self.cur_sediment, 0, self.key_sediment, 0, c.wgpuBufferGetSize(self.cur_sediment));
                 self.t_anchor = 0;
                 self.keyframes += 1;
                 self.recordCull(encoder);

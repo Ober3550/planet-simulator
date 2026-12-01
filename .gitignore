@@ -2,3 +2,4 @@
 zig-out/
 zig-pkg/
 tools/.cache/
+tools/__pycache__/

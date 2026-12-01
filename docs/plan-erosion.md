@@ -94,6 +94,30 @@ sediment-free basement, while Earth's old sea floor carries 0.3–0.6 km of
 sediment. See plan-tectonics.md / terrain-progress.md for the measurement.
 River sediment (E2) and coastal sediment (E2b) feed the same field later.
 
+**Done.** `key_sediment` / `cur_sediment` (m) are carried with the plates
+like the crust: new sea floor starts bare, subducted sea floor takes its
+sediment down (accretionary wedges are below the grid), and the surface
+rises by 0.55 × the thickness (sediment ρ ≈ 2.0 replacing water over
+mantle). Pelagic settling only: carbonate ooze 10 m/Myr above the CCD
+(4.5 km), red clay 1 m/Myr below it, integrated along each floor's
+subsidence; the starting ocean begins with what its age has collected.
+`compare.py` reports sea-floor sediment; dumps write FILE.sediment. Cost
+~0.3 ms/iteration (11.0 → 11.7 ms coupled).
+
+| Run | Sea-floor sediment mean (m) | Ocean mean (m) | Hypsometry distance (m) |
+|---|---|---|---|
+| Seed 1 | 354 | −4824 → −4638 | 757 → 658 |
+| Seed 2 | 334 | −4726 → −4550 | 740 → 646 |
+| Seed 3 | 315 | −4626 → −4460 | 602 → 517 |
+| Torus | 294 | −4575 → −4418 | 714 → 630 |
+
+The ocean is still 567 m of the 658 m distance (seed 1), now in the middle
+of the depth range: at the 50th and 60th percentiles of elevation we are at
+−4.5 and −3.4 km, Earth at −3.3 and −1.9 km. That is continental slopes,
+rises and submerged continental crust (~11% of Earth's surface; ~3% of ours),
+which river and coastal sediment (E2, E2b) and thinned rifted margins (T5)
+build.
+
 ### E2b. Coastal and wave erosion
 
 Waves and storms erode coasts and the shallow sea bed and move the material

@@ -30,6 +30,11 @@
 // (plates_reach.wgsl). Other plates are skipped: their departure point cannot
 // be one they owned. Exact, and 4–8× faster than testing every plate.
 @group(0) @binding(7) var<storage, read> reach: array<vec2u>;
+// Sediment thickness (m), carried like the crust. New sea floor starts bare;
+// the sediment on subducting sea floor goes down with it (accretionary
+// wedges are below the grid's resolution).
+@group(0) @binding(8) var<storage, read> key_sediment: array<f32>;
+@group(0) @binding(9) var<storage, read_write> cur_sediment: array<f32>;
 
 // Bilinear sample of the keyframe's terrain offset (crust.w). Unlike the plate
 // ids it is continuous, and nearest sampling would make it jump by a whole
@@ -67,6 +72,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     var winner_thickness = 0.0;
     var winner_offset = 0.0;
     var winner_gain = 0.0;
+    var winner_sediment = 0.0;
     var gain = 0.0;
     var continental = 0.0;
     let mask = reach[block_index(id.z, xy)];
@@ -92,6 +98,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             winner_thickness = crust.z;
             winner_offset = key_offset(tc);
             winner_gain = share;
+            winner_sediment = key_sediment[i];
         }
     }
 
@@ -99,10 +106,17 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         // New sea floor in an open rift: oceanic, age 0, 7 km thick.
         cur_plate[out] = no_plate;
         cur_crust[out] = vec4f(0.0, 0.0, oceanic_ref_km, 0.0);
+        cur_sediment[out] = 0.0;
     } else {
         // Everything but the overriding plate's own share is thickening.
         let thickness = min(winner_thickness + gain - winner_gain, params.max_thickness);
         cur_plate[out] = winner;
         cur_crust[out] = vec4f(continental, winner_age + params.t_anchor, thickness, winner_offset);
+        // Pelagic settling since the keyframe, on sea floor only.
+        var settled = 0.0;
+        if (continental < 0.5) {
+            settled = pelagic_sediment(winner_age + params.t_anchor) - pelagic_sediment(winner_age);
+        }
+        cur_sediment[out] = winner_sediment + settled;
     }
 }

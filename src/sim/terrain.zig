@@ -219,8 +219,8 @@ pub const Terrain = struct {
                 return .{ .buffer = buf };
             }
         }.of;
-        self.init_group = group(gpu, self.init_pipeline, &.{ topo, params, b(plates.cur_crust), b(plates.key_crust), b(self.height), b(self.water), b(self.flow), b(self.delta), b(self.delta_thick) });
-        self.compose_group = group(gpu, self.compose_pipeline, &.{ topo, .none, b(plates.cur_crust), b(self.delta), b(self.height), b(self.water) });
+        self.init_group = group(gpu, self.init_pipeline, &.{ topo, params, b(plates.cur_crust), b(plates.key_crust), b(self.height), b(self.water), b(self.flow), b(self.delta), b(self.delta_thick), b(plates.cur_sediment) });
+        self.compose_group = group(gpu, self.compose_pipeline, &.{ topo, .none, b(plates.cur_crust), b(self.delta), b(self.height), b(self.water), b(plates.cur_sediment) });
         self.fold_group = group(gpu, self.fold_pipeline, &.{ topo, .none, b(plates.cur_crust), b(plates.key_crust), b(self.delta), b(self.delta_thick) });
         self.fill_groups = .{
             group(gpu, self.fill_pipeline, &.{ topo, params, b(self.height), b(self.water), b(self.water_next) }),
