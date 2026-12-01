@@ -6,7 +6,7 @@ struct PlateParams {
     plate_count: u32,
     seed: u32,
     layer: u32,           // display layer: 0 plates, 1 crust, 2 crust age, 3 speed, 4 height
-    flags: u32,           // display: bit 0 boundaries, bit 1 velocity arrows, bit 2 height land only
+    flags: u32,           // display: bit 0 boundaries, bit 1 velocity arrows, bit 2 height land only, bits 3–4 grey scale
     warp: f32,            // domain-warp strength for the initial Voronoi partition
     warp_frequency: f32,
     continent_level: f32, // noise threshold above which crust starts continental
@@ -20,7 +20,7 @@ struct PlateParams {
     relax: f32,           // thickness relaxation rate per pass (plates_relax.wgsl)
     grey_range: f32,      // height layer: metres mapped to full white
     max_thickness: f32,   // km; crust thicker than this spreads out instead
-    _pad0: f32,
+    grey_knee: f32,       // stretched grey scale: metres of near-linear range
     _pad1: f32,
     _pad2: f32,
 }
@@ -91,6 +91,18 @@ fn nearest_index(tc: TileCoord) -> u32 {
     let n = grid_n();
     let xy = clamp(vec2i(floor(tc.st * f32(n))), vec2i(0), vec2i(n - 1));
     return field_index(tc.tile, xy);
+}
+
+// Noise that decides where the starting crust is continental: above
+// `continent_level` (solved for the configured continental fraction from a
+// histogram of this noise, plates_continent_hist.wgsl).
+fn continent_noise(p: vec3f) -> f32 {
+    return topo_fbm(p, 1.8, params.seed ^ 0xc0ffee11u);
+}
+
+// Histogram bin of continent noise over [−1, 1] (hist_bins bins).
+fn continent_bin(v: f32) -> u32 {
+    return u32(clamp((v + 1.0) * 0.5 * f32(hist_bins), 0.0, f32(hist_bins) - 0.5));
 }
 
 fn texel_st(xy: vec2i) -> vec2f {

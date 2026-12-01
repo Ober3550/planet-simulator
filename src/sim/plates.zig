@@ -72,8 +72,9 @@ pub const Config = struct {
     /// Domain-warp strength and frequency for plate outlines.
     warp: f32 = 0.3,
     warp_frequency: f32 = 1.6,
-    /// Noise threshold for continental crust; higher means less land.
-    continent_level: f32 = 0.06,
+    /// Share of the surface that starts as continental crust. Earth's is
+    /// ~0.4 (including shelves); about a quarter of it ends up below sea level.
+    continental_fraction: f32 = 0.4,
     /// Plate speeds are drawn from [0.15, 1.0] deg/Myr at Earth's radius
     /// (1.7 to 11 cm/yr), times this.
     speed_scale: f32 = 1.0,
@@ -82,7 +83,7 @@ pub const Config = struct {
     /// Crust thickening where plates converge (see plates_move.wgsl): the
     /// share of a subducting continent's / ocean's crust added to the
     /// overriding plate, per keyframe.
-    collision: f32 = 0.3,
+    collision: f32 = 1.0,
     arc: f32 = 0.15,
     /// Crust thicker than this (km) is capped; about Tibet's.
     max_thickness: f32 = 70,
@@ -125,7 +126,8 @@ pub const Params = extern struct {
     relax: f32 = 0,
     grey_range: f32 = 6000,
     max_thickness: f32 = 70,
-    _pad: [3]f32 = .{ 0, 0, 0 },
+    grey_knee: f32 = 300,
+    _pad: [2]f32 = .{ 0, 0 },
 };
 
 comptime {
@@ -141,6 +143,12 @@ const block_texels = 16;
 pub const flag_boundaries: u32 = 1;
 pub const flag_arrows: u32 = 2;
 pub const flag_land_only: u32 = 4;
+const grey_mode_shift = 3;
+
+/// Heightmap grey scale; mirrors the grey_* constants in relief.wgsl.
+pub const GreyMode = enum(u32) { linear = 0, stretched = 1, equalised = 2 };
+/// Height histogram bins for the equalised grey scale (relief.wgsl).
+pub const hist_bins = 2048;
 
 /// Display options; they never affect the simulation.
 pub const DisplayOptions = struct {
@@ -151,6 +159,9 @@ pub const DisplayOptions = struct {
     /// black (land-only grey scale) or part of the ramp.
     grey_range: f32 = 6000,
     land_only: bool = false,
+    grey_mode: GreyMode = .stretched,
+    /// Stretched scale: metres around sea level kept near-linear.
+    grey_knee: f32 = 300,
     /// Height layer with the terrain sim on: rivers and lakes in blue.
     rivers: bool = true,
 };
@@ -295,6 +306,16 @@ pub const Plates = struct {
     reach: c.WGPUBuffer,
     /// Packed RGBA8 per texel (halos included), drawn by the views.
     display: c.WGPUBuffer,
+    /// Height histogram and its CDF, for the equalised grey scale. The
+    /// terrain fills the histogram with its own kernel and shares the CDF.
+    hist: c.WGPUBuffer,
+    cdf: c.WGPUBuffer,
+    hist_pipeline: c.WGPUComputePipeline,
+    cdf_pipeline: c.WGPUComputePipeline,
+    continent_hist_pipeline: c.WGPUComputePipeline,
+    continent_hist_group: c.WGPUBindGroup,
+    hist_group: c.WGPUBindGroup,
+    cdf_group: c.WGPUBindGroup,
 
     init_pipeline: c.WGPUComputePipeline,
     move_pipeline: c.WGPUComputePipeline,
@@ -348,6 +369,14 @@ pub const Plates = struct {
             .presence_group = undefined,
             .reach_group = undefined,
             .display = gpu.buffer("plates display", storage, texels * 4),
+            .hist = gpu.buffer("height histogram", storage, hist_bins * 4),
+            .cdf = gpu.buffer("height cdf", storage, (hist_bins + 4) * 4),
+            .hist_pipeline = gpu.computePipeline("plates histogram", shader(grid.kind, "plates_histogram.wgsl")),
+            .cdf_pipeline = gpu.computePipeline("height cdf", @embedFile("../shaders/relief.wgsl") ++ @embedFile("../shaders/height_cdf.wgsl")),
+            .hist_group = undefined,
+            .cdf_group = undefined,
+            .continent_hist_pipeline = gpu.computePipeline("continent histogram", shader(grid.kind, "plates_continent_hist.wgsl")),
+            .continent_hist_group = undefined,
             .init_pipeline = gpu.computePipeline("plates init", shader(grid.kind, "plates_init.wgsl")),
             .move_pipeline = gpu.computePipeline("plates move", shader(grid.kind, "plates_move.wgsl")),
             .boundary_pipeline = gpu.computePipeline("plates boundary", shader(grid.kind, "plates_boundary.wgsl")),
@@ -376,8 +405,11 @@ pub const Plates = struct {
         self.reach_group = makeGroup(gpu, self.reach_pipeline, &.{ .{ .buffer = self.topology }, .{ .buffer = self.params_buffer }, .none, .{ .buffer = self.presence }, .{ .buffer = self.reach } });
         self.boundary_group = makeGroup(gpu, self.boundary_pipeline, &(common ++ [_]Gpu.Binding{ .{ .buffer = self.cur_plate }, .{ .buffer = self.boundary } }));
         self.display_group = makeGroup(gpu, self.display_pipeline, &(common ++ [_]Gpu.Binding{
-            .{ .buffer = self.cur_plate }, .{ .buffer = self.cur_crust }, .{ .buffer = self.boundary }, .{ .buffer = self.display },
+            .{ .buffer = self.cur_plate }, .{ .buffer = self.cur_crust }, .{ .buffer = self.boundary }, .{ .buffer = self.display }, .{ .buffer = self.cdf },
         }));
+        self.hist_group = makeGroup(gpu, self.hist_pipeline, &.{ .{ .buffer = self.topology }, .none, .none, .{ .buffer = self.cur_crust }, .{ .buffer = self.hist } });
+        self.cdf_group = makeGroup(gpu, self.cdf_pipeline, &.{ .{ .buffer = self.hist }, .{ .buffer = self.cdf } });
+        self.continent_hist_group = makeGroup(gpu, self.continent_hist_pipeline, &.{ .{ .buffer = self.topology }, .{ .buffer = self.params_buffer }, .none, .{ .buffer = self.hist } });
 
         self.fill_groups = .{
             makeGroup(gpu, self.fill_pipeline, &.{ .{ .buffer = self.topology }, .none, .none, .{ .buffer = self.cur_plate }, .{ .buffer = self.key_plate } }),
@@ -401,7 +433,9 @@ pub const Plates = struct {
 
     pub fn deinit(self: *Plates) void {
         for ([_]c.WGPUBindGroup{ self.presence_group, self.reach_group, self.relax_groups[0], self.relax_groups[1] }) |g| c.wgpuBindGroupRelease(g);
-        for ([_]c.WGPUComputePipeline{ self.presence_pipeline, self.reach_pipeline, self.relax_pipeline }) |p| c.wgpuComputePipelineRelease(p);
+        for ([_]c.WGPUComputePipeline{ self.presence_pipeline, self.reach_pipeline, self.relax_pipeline, self.hist_pipeline, self.cdf_pipeline, self.continent_hist_pipeline }) |p| c.wgpuComputePipelineRelease(p);
+        for ([_]c.WGPUBindGroup{ self.hist_group, self.cdf_group, self.continent_hist_group }) |g| c.wgpuBindGroupRelease(g);
+        for ([_]c.WGPUBuffer{ self.hist, self.cdf }) |b| c.wgpuBufferRelease(b);
         for ([_]c.WGPUBuffer{ self.presence, self.reach }) |b| c.wgpuBufferRelease(b);
         for ([_]c.WGPUBindGroup{ self.init_group, self.move_group, self.boundary_group, self.display_group, self.fill_groups[0], self.fill_groups[1] }) |g| c.wgpuBindGroupRelease(g);
         for ([_]c.WGPUComputePipeline{ self.init_pipeline, self.move_pipeline, self.boundary_pipeline, self.display_pipeline, self.fill_pipeline }) |p| c.wgpuComputePipelineRelease(p);
@@ -433,7 +467,7 @@ pub const Plates = struct {
             .seed = self.config.seed,
             .warp = self.config.warp,
             .warp_frequency = self.config.warp_frequency,
-            .continent_level = self.config.continent_level,
+            .continent_level = 0,
             .km_per_unit = @floatCast(kmPerUnit(self.grid.kind, self.config)),
             .collision = self.config.collision,
             .arc = self.config.arc,
@@ -458,6 +492,7 @@ pub const Plates = struct {
         }
         c.wgpuQueueWriteBuffer(gpu.queue, self.params_buffer, 0, &self.params, @sizeOf(Params));
         c.wgpuQueueWriteBuffer(gpu.queue, self.plates_buffer, 0, &self.plate_table, @sizeOf([max_plates]PlateGpu));
+        self.params.continent_level = self.solveContinentLevel(gpu);
         c.wgpuQueueWriteBuffer(gpu.queue, self.params_buffer, 0, &self.params, @sizeOf(Params));
 
         const encoder = c.wgpuDeviceCreateCommandEncoder(gpu.device, null);
@@ -470,6 +505,24 @@ pub const Plates = struct {
         c.wgpuComputePassEncoderRelease(pass);
         self.recordCull(encoder);
         submit(gpu, encoder);
+    }
+
+    /// The continent-noise threshold that makes `continental_fraction` of the
+    /// texels continental: a GPU histogram of the noise, read back (8 KB).
+    fn solveContinentLevel(self: *Plates, gpu: *Gpu) f32 {
+        const encoder = c.wgpuDeviceCreateCommandEncoder(gpu.device, null);
+        defer c.wgpuCommandEncoderRelease(encoder);
+        c.wgpuCommandEncoderClearBuffer(encoder, self.hist, 0, hist_bins * 4);
+        const pass = c.wgpuCommandEncoderBeginComputePass(encoder, null);
+        gpu_mod.dispatchTiles(pass, self.continent_hist_pipeline, self.continent_hist_group, self.grid.n, self.grid.tileCount());
+        c.wgpuComputePassEncoderEnd(pass);
+        c.wgpuComputePassEncoderRelease(pass);
+        submit(gpu, encoder);
+        const bytes = gpu.readBuffer(std.heap.page_allocator, self.hist) catch return 0;
+        defer std.heap.page_allocator.free(bytes);
+        var counts: [hist_bins]u32 = undefined;
+        @memcpy(std.mem.sliceAsBytes(&counts), bytes[0 .. hist_bins * 4]);
+        return continentLevel(&counts, self.config.continental_fraction);
     }
 
     /// Rebuilds the per-block plate masks from the keyframe.
@@ -571,13 +624,30 @@ pub const Plates = struct {
     pub fn recordDisplay(self: *Plates, gpu: *Gpu, encoder: c.WGPUCommandEncoder, options: DisplayOptions) void {
         self.params.layer = @backingInt(options.layer);
         self.params.flags = (if (options.boundaries) flag_boundaries else 0) | (if (options.arrows) flag_arrows else 0) |
-            (if (options.land_only) flag_land_only else 0);
+            (if (options.land_only) flag_land_only else 0) | (@backingInt(options.grey_mode) << grey_mode_shift);
         self.params.grey_range = options.grey_range;
+        self.params.grey_knee = options.grey_knee;
         self.params.t_anchor = @floatCast(self.t_anchor);
         c.wgpuQueueWriteBuffer(gpu.queue, self.params_buffer, 0, &self.params, @sizeOf(Params));
 
+        if (options.layer == .height and options.grey_mode == .equalised)
+            self.recordEqualise(encoder, self.hist_pipeline, self.hist_group);
         const pass = c.wgpuCommandEncoderBeginComputePass(encoder, null);
         gpu_mod.dispatchTiles(pass, self.display_pipeline, self.display_group, self.grid.n + 2 * halo, self.grid.tileCount());
+        c.wgpuComputePassEncoderEnd(pass);
+        c.wgpuComputePassEncoderRelease(pass);
+    }
+
+    /// Rebuilds the CDF for the equalised grey scale: clears the histogram,
+    /// runs `pipeline` (a histogram kernel over interior texels, writing
+    /// `hist`) and the CDF kernel.
+    pub fn recordEqualise(self: *Plates, encoder: c.WGPUCommandEncoder, pipeline: c.WGPUComputePipeline, group: c.WGPUBindGroup) void {
+        c.wgpuCommandEncoderClearBuffer(encoder, self.hist, 0, hist_bins * 4);
+        const pass = c.wgpuCommandEncoderBeginComputePass(encoder, null);
+        gpu_mod.dispatchTiles(pass, pipeline, group, self.grid.n, self.grid.tileCount());
+        c.wgpuComputePassEncoderSetPipeline(pass, self.cdf_pipeline);
+        c.wgpuComputePassEncoderSetBindGroup(pass, 0, self.cdf_group, 0, null);
+        c.wgpuComputePassEncoderDispatchWorkgroups(pass, 1, 1, 1);
         c.wgpuComputePassEncoderEnd(pass);
         c.wgpuComputePassEncoderRelease(pass);
     }
@@ -589,7 +659,35 @@ pub const Plates = struct {
     }
 };
 
+/// Noise threshold (over [−1, 1], `hist_bins` bins) above which `fraction`
+/// of the histogram lies, interpolated within the bin.
+pub fn continentLevel(counts: *const [hist_bins]u32, fraction: f32) f32 {
+    var total: u64 = 0;
+    for (counts) |n| total += n;
+    if (total == 0) return 0;
+    const want: f64 = @as(f64, std.math.clamp(fraction, 0, 1)) * @as(f64, @floatFromInt(total));
+    var above: f64 = 0;
+    var b: usize = hist_bins;
+    while (b > 0) {
+        b -= 1;
+        const n: f64 = @floatFromInt(counts[b]);
+        if (above + n >= want) {
+            const t = if (n > 0) (want - above) / n else 0; // share of this bin above the level
+            return @floatCast((@as(f64, @floatFromInt(b)) + 1 - t) / hist_bins * 2 - 1);
+        }
+        above += n;
+    }
+    return -1;
+}
+
 // ── Tests ───────────────────────────────────────────────────────────────────
+
+test "continent level splits the histogram at the fraction" {
+    const counts: [hist_bins]u32 = @splat(10); // uniform over [−1, 1]
+    try std.testing.expectApproxEqAbs(@as(f32, 0), continentLevel(&counts, 0.5), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.6), continentLevel(&counts, 0.2), 1e-3);
+    try std.testing.expectEqual(@as(f32, 1), continentLevel(&counts, 0));
+}
 
 const testing = std.testing;
 

@@ -31,10 +31,10 @@ struct TerrainParams {
     km_per_unit: f32,    // world unit in km
     min_slope: f32,      // gradient imposed across filled depressions so they drain
     grey_range: f32,     // height layer: metres mapped to full white
-    flags: u32,          // display: bit 0 land only, bit 1 rivers and lakes
+    flags: u32,          // display: bit 0 land only, bit 1 rivers and lakes, bits 2–3 grey scale
     river_texels: f32,   // rivers overlay: drainage (in texels) where a river starts
     seed: u32,
-    _pad0: f32,
+    grey_knee: f32,      // stretched grey scale: metres of near-linear range
     roughness: f32,      // metres of fine-scale relief added at reset
     _pad: f32,
 }

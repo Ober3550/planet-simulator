@@ -81,11 +81,13 @@ const usage =
     \\  --tile-size N            texels per tile/chunk side (default 256 sphere, 128 torus)
     \\  --erosion                run hydrology and erosion with the tectonics; show the heightmap
     \\  --layer NAME             display layer: plates, crust, age, speed, height
+    \\  --grey NAME              height grey scale: linear, stretched, equalised
     \\  --frames N               quit after N frames (smoke tests)
     \\  --capture DIR            save globe/net BMPs to DIR
     \\  --capture-every X        capture interval in simulated time (default 2.5)
     \\  --bench N                time N iterations on the GPU, log per-kernel times, exit
-    \\  --dump FILE              with --bench: write the final plate ids to FILE
+    \\  --dump FILE              with --bench: write the final plate ids to FILE; with --erosion
+    \\                           also FILE.height/.water/.flow/.crust and FILE.json (tools/compare.py)
     \\  --rotation-test          run the icosphere rotation test instead of plates
 ;
 
@@ -97,6 +99,7 @@ const Options = struct {
     paused: bool = false,
     erosion: bool = false,
     layer: ?plates_mod.Layer = null,
+    grey: ?plates_mod.GreyMode = null,
     rotation_test: bool = false,
     plates: plates_mod.Config = .{},
     iterations: u32 = 400,
@@ -148,6 +151,9 @@ fn parseArgs(args: []const [:0]const u8) !Options {
         } else if (std.mem.eql(u8, a, "--myr-per-iteration") and has_value) {
             i += 1;
             o.plates.myr_per_iteration = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, a, "--grey") and has_value) {
+            i += 1;
+            o.grey = std.meta.stringToEnum(plates_mod.GreyMode, args[i]) orelse return error.InvalidArguments;
         } else if (std.mem.eql(u8, a, "--frames") and has_value) {
             i += 1;
             o.frame_limit = try std.fmt.parseInt(u64, args[i], 10);
@@ -259,6 +265,7 @@ pub fn main(init: std.process.Init) !void {
         plate_ui.display.layer = .height;
     }
     if (options.layer) |l| plate_ui.display.layer = l;
+    if (options.grey) |g| plate_ui.display.grey_mode = g;
     var last_time = c.glfwGetTime();
     var frame_ms: f64 = 0;
     var frames: u64 = 0;
@@ -358,7 +365,7 @@ pub fn main(init: std.process.Init) !void {
 
         switch (sim) {
             .plates => |*p| if (plate_ui.display.layer == .height and terrainMode(&plate_ui) != .off)
-                terrain.?.recordDisplay(&gpu, encoder, plate_ui.display)
+                terrain.?.recordDisplay(&gpu, encoder, p, plate_ui.display)
             else
                 p.recordDisplay(&gpu, encoder, plate_ui.display),
             .rotation => |*r| {
@@ -462,6 +469,12 @@ fn bench(gpu: *Gpu, gpa: std.mem.Allocator, io: std.Io, g: Grid, options: Option
                 const name = try std.fmt.bufPrint(&name_buf, "{s}{s}", .{ path, f.ext });
                 try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = name, .data = bytes });
             }
+            // FILE.json: the layout the fields need to be read back (tools/compare.py).
+            var name_buf: [1024]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buf, "{s}.json", .{path});
+            var json_buf: [512]u8 = undefined;
+            const json = try std.fmt.bufPrint(&json_buf, "{{\"kind\": \"{s}\", \"n\": {d}, \"tiles_per_side\": {d}, \"tiles\": {d}, \"halo\": {d}, \"texel_km\": {d:.4}, \"myr\": {d:.3}, \"iterations\": {d}}}\n", .{ @tagName(g.kind), g.n, g.tiles_per_side, g.tileCount(), plates_mod.halo, @sqrt(tr.params.texel_area) / 1000, p.simTimeMyr(), iterations });
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = name, .data = json });
         }
     }
     if (options.dump) |path| {
@@ -639,7 +652,12 @@ fn drawTectonicsTab(sim: *Plates, pu: *PlateUi) void {
     }
     changed = c.igSliderFloat("Warp", &cfg.warp, 0, 0.8, "%.2f", 0) or changed;
     changed = c.igSliderFloat("Warp frequency", &cfg.warp_frequency, 0.5, 4, "%.2f", 0) or changed;
-    changed = c.igSliderFloat("Continent level", &cfg.continent_level, -0.3, 0.3, "%.2f", 0) or changed;
+    var continental_pct = cfg.continental_fraction * 100;
+    if (c.igSliderFloat("Continental crust (%)", &continental_pct, 0, 100, "%.0f", 0)) {
+        cfg.continental_fraction = continental_pct / 100;
+        changed = true;
+    }
+    c.igSetItemTooltip("Share of the surface that starts continental. Earth: ~40%, about a quarter of it shelves below sea level.");
 
     c.igSeparatorText("Motion");
     changed = c.igSliderFloat("Speed scale", &cfg.speed_scale, 0.1, 3, "%.2f", 0) or changed;
@@ -691,7 +709,19 @@ fn drawTectonicsTab(sim: *Plates, pu: *PlateUi) void {
 }
 
 fn drawHeightOptions(pu: *PlateUi, rivers: bool) void {
-    _ = c.igSliderFloat("White at (m)", &pu.display.grey_range, 500, 9000, "%.0f", 0);
+    var mode: c_int = @intCast(@backingInt(pu.display.grey_mode));
+    if (c.igCombo_Str("Grey scale", &mode, "Linear\x00Stretched\x00Equalised\x00\x00", -1))
+        pu.display.grey_mode = @enumFromInt(@as(u32, @intCast(mode)));
+    c.igSetItemTooltip("Linear: even steps. Stretched: most grey levels near sea level (asinh).\nEqualised: each height by its rank, sea and land separately.");
+    switch (pu.display.grey_mode) {
+        .linear => _ = c.igSliderFloat("White at (m)", &pu.display.grey_range, 500, 9000, "%.0f", 0),
+        .stretched => {
+            _ = c.igSliderFloat("White at (m)", &pu.display.grey_range, 500, 9000, "%.0f", 0);
+            _ = c.igSliderFloat("Detail near sea level (m)", &pu.display.grey_knee, 20, 3000, "%.0f", c.ImGuiSliderFlags_Logarithmic);
+            c.igSetItemTooltip("Heights within about this of sea level are spread evenly; beyond it the scale compresses.");
+        },
+        .equalised => {},
+    }
     _ = c.igCheckbox("Land only (sea black)", &pu.display.land_only);
     if (rivers) {
         c.igSameLine(0, -1);

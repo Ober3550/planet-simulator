@@ -129,7 +129,7 @@ this file records the choices made while building, and the reasons for them.
 ## Tectonic plates (`src/sim/plates.zig`, `src/shaders/plates_*.wgsl`)
 
 - **Determinism.** A run is a pure function of `Config` (seed, plate count,
-  warp, continent level, speed scale, Myr per iteration) and the iteration
+  warp, continental fraction, speed scale, Myr per iteration) and the iteration
   count. Plate centres, weights, Euler poles, speeds, colours and buoyancy
   ranks come from `std.Random.DefaultPrng(seed)` on the CPU. Noise on the GPU
   is a hash of the integer lattice and the seed. Iterations per frame do not
@@ -138,19 +138,40 @@ this file records the choices made while building, and the reasons for them.
   `dot(p_warped, centre) + weight`, where `p_warped` is p displaced by fBm. The
   weights give a mix of large and small plates. Continental crust is fBm above
   `continent_level`, independent of plates, so continents can straddle them.
+  The level is solved for `continental_fraction` (default 0.4, Earth's
+  share including shelves) from a GPU histogram of that noise, read back
+  once per generation: a raw threshold gave 20% continental crust on the
+  sphere and 11% on the torus. Continents thin towards their edges (to
+  24 km over ~150 km) into shelves and continental slopes. Sea-floor ages
+  start skewed young like Earth's (area falling off linearly to 180 Myr,
+  mean ~60 Myr).
 - **State.** `plate` (u32 id) and `crust` (vec4: continental 0/1, age in Myr,
   thickness in km, terrain offset in m) per texel, as a current copy and a
   keyframe copy, plus a boundary code.
 - **Elevation** follows from the crust (`relief.wgsl`): continents by Airy
   isostasy (+500 m at 35 km, 0.15 km per extra km of crust), sea floor from
-  age (−2.6 km at the ridge, −0.345 km·√age to 120 Myr), plus the terrain
-  offset `crust.w`. Continents start 35 ± 6 km thick, oceans 7 km.
-- **Mountain building.** Where plates overlap, a share of each subducting
-  claimant's crust thickens the winner (`collision` for continental crust,
-  `arc` for oceanic), capped at `max_thickness`. The overlap only persists at
-  the keyframe, so each keyframe adds one band along the boundary; at each
-  keyframe `plates_relax` (8 ping-pong passes) diffuses thickness within each
-  plate, spreading the bands into a belt.
+  age (GDH1, Stein & Stein 1992: −2.6 km at the ridge, −0.365 km·√age to
+  20 Myr, then levelling off towards −5.65 km), plus the terrain offset
+  `crust.w`. Continents start 35 ± 6 km thick, oceans 7 km.
+- **Mountain building.** Where plates overlap, continental crust always
+  overrides oceanic crust (it is too buoyant to subduct); between crust of
+  the same kind the plate's buoyancy rank decides. A share of each other
+  claimant's crust thickens the winner (`collision`, default 1, for
+  continental crust; `arc` for oceanic), capped at `max_thickness`. The
+  overlap only persists at the keyframe, so each keyframe adds one band along
+  the boundary; at each keyframe `plates_relax` (8 ping-pong passes) diffuses
+  thickness within each plate and crust type, spreading the bands into a
+  belt.
+- **Continental crust budget** (measured with `tools/compare.py` dumps).
+  Three sinks lost 40–57% of the continental volume in 100 Myr:
+  `collision` 0.3 discarded 70% of colliding continents; plate rank let
+  oceanic plates override continents, leaving 17 km "continental" crust 2 km
+  under the sea; and relaxation across the continent–ocean edge bled crust
+  into the ocean every keyframe. With those fixed, the remaining sink is the
+  70 km cap (with no cap the volume is conserved, but belts reach 48 km
+  high). Continental *area* still falls from 40% to ~26% in 100 Myr as
+  collisions turn area into thickness; real orogens also spread sideways
+  (gravitational collapse, extrusion), which is not modelled yet.
 - **Motion: exact rotation from a keyframe.** Each iteration, each texel asks
   every plate k where its material was at the keyframe (rotate by `-|ω_k| t`
   about k's pole) and whether k owned that point then (nearest texel). No
@@ -425,6 +446,55 @@ Cautions:
 - Davy & Lague 2009, *Fluvial erosion/transport equation of landscape evolution models revisited*, JGR.
 - Yuan et al. 2019, *A new efficient method to solve the stream power law model taking into account sediment deposition*, JGR Earth Surface.
 - Mei, Decaudin & Hu 2007, *Fast Hydraulic Erosion Simulation and Visualization on GPU*, Pacific Graphics.
+
+## Comparing with Earth (`tools/compare.py`)
+
+Progress, measurements and open problems are summarised in
+[terrain-progress.md](terrain-progress.md).
+
+`--bench N --erosion --dump FILE` writes the fields plus `FILE.json` (layout,
+texel size, time). `python3 tools/compare.py FILE` (numpy only) downloads
+Earth's relief once (ETOPO1 at 0.25° from NOAA ERDDAP, 2 MB, cached in
+`tools/.cache/`) and prints, side by side and area-weighted: land and shelf
+fractions, elevation percentiles, land and ocean means, land slope
+percentiles at texel scale (Earth block-averaged to our texel size), and
+two summary distances (the Wasserstein-1 distance between the elevation
+distributions, whole surface and land, and between the slope
+distributions). It also writes a side-by-side image in the stretched grey
+scale and a hypsometric curve (SVG). The sphere is shown as its 10 tiles,
+not a map projection.
+
+Sphere 10 × 256², 100 Myr, before → after the calibration above:
+
+| measure | Earth | before | after |
+|---|---:|---:|---:|
+| land % | 29.0 | 10.5 | 21.3 |
+| shelf % | 5.3 | 1.4 | 2.6 |
+| ocean mean m | −3685 | −4897 | −4736 |
+| land p50 / p90 / p99 m | 421 / 2118 / 4648 | 458 / 2916 / 6121 | 418 / 1992 / 6022 |
+| hypsometry distance m | 0 | 1914 | 1218 |
+| land hypsometry distance m | 0 | 262 | 228 |
+
+Still off: too little land (collisional area loss, above); the ocean is too
+deep and too old (median ~95 Myr after 100 Myr: subduction does not prefer
+old sea floor, and nothing builds continental rises); too few shelves (no
+sediment yet); the 1% highest land is too high, and coastal texels too
+steep (the continental slope spans one or two texels).
+
+## Heightmap grey scales
+
+The Height layer has three mappings (`relief_grey` in `relief.wgsl`), sea
+level always at mid-grey (or black with "land only"):
+- **Linear:** [−range, +range] → black..white.
+- **Stretched** (default): asinh with a knee (default 300 m): linear within
+  about the knee of sea level and logarithmic beyond, so the plains and
+  shelves where most of the surface sits get most of the grey levels. The
+  sea stretches down to 10 km.
+- **Equalised:** each height's rank, sea and land equalised separately. A
+  GPU histogram (2048 bins of 10 m, with sea level on a bin edge; atomics),
+  then a one-workgroup scan into a CDF (`height_cdf.wgsl`), only when this
+  mode is shown. It shows the most structure, including artifacts (sea-floor
+  age bands, straight plate edges, staircase coasts).
 
 ## Performance (`--bench N`, `--dump FILE`)
 

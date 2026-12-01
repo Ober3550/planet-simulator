@@ -1,8 +1,11 @@
 // Spreads thickened crust at each keyframe: thickness diffuses towards the
-// mean of its same-plate neighbours (±s, ±t), standing in for gravitational
-// collapse and flexure. Without it, all thickening would pile up in the
-// single band that was overlapped at each keyframe. Ping-pongs between two
-// crust buffers; only thickness changes.
+// mean of its neighbours (±s, ±t) on the same plate and of the same crust
+// type, standing in for gravitational collapse and flexure. Continental and
+// oceanic crust do not mix: spreading across a continent's edge bled its
+// crust into the ocean at every keyframe, and the thinned margins sank.
+// Without relaxation, all thickening would pile up in the single band that
+// was overlapped at each keyframe. Ping-pongs between two crust buffers;
+// only thickness changes.
 
 @group(0) @binding(3) var<storage, read> plate_ids: array<u32>;
 @group(0) @binding(4) var<storage, read> src: array<vec4f>;
@@ -29,7 +32,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             } else {
                 j = nearest_index(topo_inverse(topo_forward(id.z, texel_st(q))));
             }
-            if (plate_ids[j] == k) {
+            if (plate_ids[j] == k && (src[j].x > 0.5) == (crust.x > 0.5)) {
                 sum += src[j].z - crust.z;
             }
         }

@@ -6,6 +6,7 @@
 @group(0) @binding(3) var<storage, read> water: array<f32>;
 @group(0) @binding(4) var<storage, read> flow: array<u32>;
 @group(0) @binding(5) var<storage, read_write> display: array<u32>;
+@group(0) @binding(6) var<storage, read> cdf: array<f32>; // equalised grey scale (height_cdf.wgsl)
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -23,7 +24,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
 
     let z = height[src];
-    var colour = vec3f(relief_grey(z, params.grey_range, (params.flags & 1u) != 0u));
+    let hc = hist_coord(z);
+    let b = u32(hc.x);
+    let equalised = mix(cdf[b], cdf[b + 1u], hc.y);
+    let mode = (params.flags >> 2u) & 3u;
+    var colour = vec3f(relief_grey(z, params.grey_range, params.grey_knee, mode, (params.flags & 1u) != 0u, equalised));
     if ((params.flags & 2u) != 0u && !is_sea(z)) {
         let blue = vec3f(0.20, 0.50, 1.00);
         let w = water[src];

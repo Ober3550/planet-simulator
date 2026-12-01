@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Compare a generated world with Earth.
+
+    zig build run -- --torus --erosion --bench 200 --dump out/world
+    python3 tools/compare.py out/world
+
+Reads a dump (FILE.json, FILE.height, FILE.water, FILE.flow) and Earth's
+relief (ETOPO1 via NOAA ERDDAP, 0.25° ≈ 28 km, ~2 MB, downloaded once into
+tools/.cache/), and prints the measures side by side:
+
+  - land fraction, shelf fraction (0 to −200 m)
+  - elevation percentiles (whole surface, land), land and ocean means
+  - hypsometry distance: the mean gap between the two sorted elevation
+    distributions (the Wasserstein-1 distance, m): 0 means the same mix of
+    heights
+  - land slope percentiles at texel scale (m/km) and their distance; slope
+    depends on resolution, so Earth is block-averaged to about our texel size
+  - ours only: lakes and rivers
+
+It also writes FILE_compare/side_by_side.png (both maps in the stretched grey
+scale of the Height layer) and FILE_compare/hypsometry.svg. Area-weighted on
+Earth (cos latitude); our texels are near equal-area. Needs only numpy.
+"""
+
+import argparse
+import json
+import os
+import struct
+import sys
+import urllib.request
+import zlib
+
+import numpy as np
+
+ETOPO_URL = (
+    "https://coastwatch.pfeg.noaa.gov/erddap/griddap/etopo180.nc"
+    "?altitude%5B(-90):15:(90)%5D%5B(-180):15:(180)%5D"
+)
+ETOPO_SHAPE = (721, 1441)  # lat −90..90, lon −180..180, 0.25°
+EARTH_DEG_KM = 111.195
+CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache", "etopo_0.25deg.nc")
+
+# Must match relief.wgsl (stretched grey scale).
+GREY_RANGE_M = 6000.0
+GREY_KNEE_M = 300.0
+RELIEF_DEEP_M = 10000.0
+
+
+# ── Loading ──────────────────────────────────────────────────────────────────
+
+
+def load_earth():
+    """Earth's elevation (m) on a 0.25° grid, north up, and each cell's
+    latitude (degrees)."""
+    if not os.path.exists(CACHE):
+        os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+        print(f"downloading Earth relief (ETOPO1, 0.25°) to {CACHE}", file=sys.stderr)
+        req = urllib.request.Request(ETOPO_URL, headers={"User-Agent": "planet-simulator-compare"})
+        with urllib.request.urlopen(req, timeout=300) as r:
+            data = r.read()
+        with open(CACHE, "wb") as f:
+            f.write(data)
+    raw = open(CACHE, "rb").read()
+    if not raw.startswith(b"CDF"):
+        sys.exit(f"{CACHE} is not a NetCDF file; delete it to download again")
+    ny, nx = ETOPO_SHAPE
+    # NetCDF classic: `altitude` (big-endian int16) is the last variable, at
+    # the end of the file, and needs no padding (ny·nx·2 is a multiple of 4).
+    z = np.frombuffer(raw[len(raw) - ny * nx * 2 :], dtype=">i2").reshape(ny, nx)
+    z = z[::-1, :-1].astype(np.float32)  # north up; drop the repeated 180° column
+    if not (z[-1].mean() > 1000 and z.min() < -8000 and z.max() > 5000):
+        sys.exit(f"{CACHE} did not decode as expected; delete it to download again")
+    lat = np.linspace(90, -90, ny)
+    return z, np.repeat(lat[:, None], nx - 1, axis=1)
+
+
+def load_dump(path):
+    meta = json.load(open(path + ".json"))
+    n, halo, tiles = meta["n"], meta["halo"], meta["tiles"]
+    pitch = n + 2 * halo
+
+    def field(ext, dtype):
+        a = np.fromfile(path + ext, dtype=dtype).reshape(tiles, pitch, pitch)
+        return a[:, halo : halo + n, halo : halo + n]
+
+    height = field(".height", np.float32)
+    water = field(".water", np.float32) if os.path.exists(path + ".water") else None
+    flow = field(".flow", np.uint32) / 64.0 if os.path.exists(path + ".flow") else None
+    return meta, height, water, flow
+
+
+def tile_mosaic(meta, a):
+    """Tiles as one image: the torus stitched as it wraps, the sphere's 10
+    tiles in two rows of five."""
+    n = meta["n"]
+    if meta["kind"] == "torus":
+        t = meta["tiles_per_side"]
+        return a.reshape(t, t, n, n).transpose(0, 2, 1, 3).reshape(t * n, t * n)[::-1]
+    return np.concatenate([np.concatenate(list(a[r * 5 : r * 5 + 5, ::-1]), axis=1) for r in range(2)], axis=0)
+
+
+# ── Measures ─────────────────────────────────────────────────────────────────
+
+
+def quantiles(x, w, q):
+    order = np.argsort(x, kind="stable")
+    cum = np.cumsum(w[order])
+    cum /= cum[-1]
+    idx = np.clip(np.searchsorted(cum, q), 0, len(x) - 1)
+    return x[order][idx]
+
+
+QGRID = np.linspace(0.0005, 0.9995, 2000)
+
+
+def distance(a, wa, b, wb):
+    """Wasserstein-1 distance between two weighted samples."""
+    return float(np.mean(np.abs(quantiles(a, wa, QGRID) - quantiles(b, wb, QGRID))))
+
+
+def summary(h, w, slope, slope_w):
+    land = h > 0
+    tot = w.sum()
+    s = {
+        "land %": 100 * w[land].sum() / tot,
+        "shelf % (0 to −200 m)": 100 * w[(h <= 0) & (h > -200)].sum() / tot,
+        "land mean m": float((h * w)[land].sum() / w[land].sum()),
+        "ocean mean m": float((h * w)[~land].sum() / w[~land].sum()),
+    }
+    for p, v in zip((5, 25, 50, 75, 95), quantiles(h.ravel(), w.ravel(), np.array([0.05, 0.25, 0.5, 0.75, 0.95]))):
+        s[f"all p{p} m"] = float(v)
+    for p, v in zip((10, 50, 90, 99), quantiles(h[land], w[land], np.array([0.1, 0.5, 0.9, 0.99]))):
+        s[f"land p{p} m"] = float(v)
+    for p, v in zip((50, 90, 99), quantiles(slope, slope_w, np.array([0.5, 0.9, 0.99]))):
+        s[f"land slope p{p} m/km"] = float(v)
+    return s
+
+
+def earth_measures(z, lat, texel_km):
+    # Block-average to about our texel size (0.25° ≈ 27.8 km at the equator).
+    k = max(1, int(round(texel_km / (0.25 * EARTH_DEG_KM))))
+    ny, nx = (z.shape[0] // k) * k, (z.shape[1] // k) * k
+    zc = z[:ny, :nx].reshape(ny // k, k, nx // k, k).mean(axis=(1, 3))
+    latc = lat[:ny, :nx].reshape(ny // k, k, nx // k, k).mean(axis=(1, 3))
+    w = np.cos(np.radians(latc))
+    dy = 0.25 * k * EARTH_DEG_KM * 1000
+    dx = dy * np.maximum(w, 1e-3)
+    gy = (np.roll(zc, -1, 0) - np.roll(zc, 1, 0)) / (2 * dy)
+    gx = (np.roll(zc, -1, 1) - np.roll(zc, 1, 1)) / (2 * dx)
+    slope = np.hypot(gx, gy) * 1000
+    ok = (zc > 0) & (np.abs(latc) < 80)
+    ok[0], ok[-1] = False, False
+    return zc, w, slope[ok], w[ok], k * 0.25 * EARTH_DEG_KM
+
+
+def our_measures(meta, h):
+    d = meta["texel_km"] * 1000
+    if meta["kind"] == "torus":
+        m = tile_mosaic(meta, h)
+        gy = (np.roll(m, -1, 0) - np.roll(m, 1, 0)) / (2 * d)
+        gx = (np.roll(m, -1, 1) - np.roll(m, 1, 1)) / (2 * d)
+        slope, land = np.hypot(gx, gy) * 1000, m > 0
+    else:  # within each tile only (the halos are not filled in dumps)
+        gy = (h[:, 2:, 1:-1] - h[:, :-2, 1:-1]) / (2 * d)
+        gx = (h[:, 1:-1, 2:] - h[:, 1:-1, :-2]) / (2 * d)
+        slope, land = np.hypot(gx, gy) * 1000, h[:, 1:-1, 1:-1] > 0
+    return slope[land], np.ones(int(land.sum()))
+
+
+# ── Images ───────────────────────────────────────────────────────────────────
+
+
+def stretched_grey(h):
+    k = GREY_KNEE_M
+    g = np.where(
+        h > 0,
+        np.arcsinh(h / k) / np.arcsinh(GREY_RANGE_M / k),
+        -np.arcsinh(np.maximum(-h, 0) / k) / np.arcsinh(RELIEF_DEEP_M / k),
+    )
+    return np.clip(0.5 + 0.5 * g, 0, 1)
+
+
+def resize_nearest(a, height):
+    rows = np.minimum((np.arange(height) * a.shape[0] / height).astype(int), a.shape[0] - 1)
+    width = int(round(a.shape[1] * height / a.shape[0]))
+    cols = np.minimum((np.arange(width) * a.shape[1] / width).astype(int), a.shape[1] - 1)
+    return a[rows][:, cols]
+
+
+def write_png(path, grey):
+    g = (np.clip(grey, 0, 1) * 255).astype(np.uint8)
+    h, w = g.shape
+    raw = b"".join(b"\x00" + g[r].tobytes() for r in range(h))
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0)))
+        f.write(chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+def write_hypsometry_svg(path, curves):
+    """Elevation against the share of the surface above it, per curve."""
+    W, H, L, B = 640, 400, 60, 40
+    lo, hi = -11000, 9000
+
+    def xy(p, z):
+        return L + p * (W - L - 10), 10 + (hi - z) / (hi - lo) * (H - B - 10)
+
+    out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" font-family="sans-serif" font-size="11">']
+    out.append(f'<rect width="{W}" height="{H}" fill="white"/>')
+    for z in range(-10000, 9001, 2000):
+        _, y = xy(0, z)
+        out.append(f'<line x1="{L}" x2="{W - 10}" y1="{y:.1f}" y2="{y:.1f}" stroke="{"#888" if z == 0 else "#e4e4e4"}"/>')
+        out.append(f'<text x="{L - 6}" y="{y + 4:.1f}" text-anchor="end">{z // 1000} km</text>')
+    for p in range(0, 101, 20):
+        x, _ = xy(p / 100, lo)
+        out.append(f'<text x="{x:.1f}" y="{H - B + 16}" text-anchor="middle">{p}%</text>')
+    out.append(f'<text x="{(W + L) / 2}" y="{H - 6}" text-anchor="middle">share of surface higher than</text>')
+    for i, (name, colour, h, w) in enumerate(curves):
+        q = quantiles(h.ravel(), w.ravel(), 1 - QGRID)
+        pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in (xy(p, z) for p, z in zip(QGRID, q)))
+        out.append(f'<polyline points="{pts}" fill="none" stroke="{colour}" stroke-width="2"/>')
+        out.append(f'<text x="{W - 20}" y="{30 + 16 * i}" text-anchor="end" fill="{colour}">{name}</text>')
+    out.append("</svg>")
+    open(path, "w").write("\n".join(out))
+
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("dump", help="the FILE given to --dump (reads FILE.json, FILE.height, …)")
+    ap.add_argument("--out", help="output directory (default FILE_compare)")
+    args = ap.parse_args()
+
+    meta, h, water, flow = load_dump(args.dump)
+    z, lat = load_earth()
+    ez, ew, eslope, eslope_w, earth_km = earth_measures(z, lat, meta["texel_km"])
+    oslope, oslope_w = our_measures(meta, h)
+    ow = np.ones_like(h)
+
+    earth = summary(ez, ew, eslope, eslope_w)
+    ours = summary(h, ow, oslope, oslope_w)
+    hyps = distance(h.ravel(), ow.ravel(), ez.ravel(), ew.ravel())
+    land_hyps = distance(h[h > 0], ow[h > 0], ez[ez > 0], ew[ez > 0])
+    slope_d = distance(oslope, oslope_w, eslope, eslope_w)
+
+    print(f"{meta['kind']} {meta['tiles']} × {meta['n']}², {meta['texel_km']:.1f} km texels, "
+          f"{meta['myr']:.0f} Myr; Earth at {earth_km:.1f} km")
+    print()
+    print(f"| {'measure':<24} | {'Earth':>8} | {'ours':>8} |")
+    print(f"|{'-' * 26}|{'-' * 9}:|{'-' * 9}:|")
+    for key in earth:
+        print(f"| {key:<24} | {earth[key]:>8.1f} | {ours[key]:>8.1f} |")
+    print()
+    print(f"hypsometry distance:      {hyps:7.0f} m   (whole surface; 0 = Earth's mix of heights)")
+    print(f"land hypsometry distance: {land_hyps:7.0f} m")
+    print(f"land slope distance:      {slope_d:7.2f} m/km")
+
+    land = h > 0
+    if water is not None and flow is not None and land.any():
+        lakes = ((water - h) >= 5) & (water < 1e8) & land
+        print()
+        print("ours only (Earth: lakes cover ~2–4% of non-glaciated land)")
+        print(f"  lakes: {100 * lakes.sum() / land.sum():.1f}% of land;"
+              f" undrained land: {100 * ((water >= 1e8) & land).sum() / land.sum():.2f}%;"
+              f" largest drainage: {flow[land].max() * meta['texel_km'] ** 2 / 1e6:.2f} M km²")
+
+    out = args.out or args.dump + "_compare"
+    os.makedirs(out, exist_ok=True)
+    rows = 360
+    e_img = resize_nearest(stretched_grey(ez), rows)
+    o_img = resize_nearest(stretched_grey(tile_mosaic(meta, h)), rows)
+    gap = np.ones((rows, 8))
+    write_png(os.path.join(out, "side_by_side.png"), np.concatenate([e_img, gap, o_img], axis=1))
+    write_hypsometry_svg(os.path.join(out, "hypsometry.svg"),
+                         [("Earth", "#2b6cb0", ez, ew), ("ours", "#c05621", h, ow)])
+    print()
+    print(f"wrote {out}/side_by_side.png and {out}/hypsometry.svg")
+
+
+if __name__ == "__main__":
+    main()

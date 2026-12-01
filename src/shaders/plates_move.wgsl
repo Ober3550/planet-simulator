@@ -6,14 +6,14 @@
 //   - no claimant: the plates pulled apart here. New oceanic crust (age 0) forms.
 //     It stays unowned (`no_plate`, an open rift) until the next keyframe, when
 //     plates_fill.wgsl splits it between the plates either side.
-//   - several claimants: the plates converge. The plate with the higher
-//     buoyancy rank overrides and the other subducts. The rank is per plate, so
-//     a boundary subducts the same way along its whole length. Continental
-//     crust is too buoyant to subduct: if any claimant brings it, it is scraped
-//     off onto the overriding plate (an accreted terrane).
-//   - converging crust thickens the overriding plate: a share (`collision`)
-//     of a subducting continent's crust, or (`arc`) of a subducting ocean's as
-//     arc volcanism. The overlap only persists at the keyframe, so each
+//   - several claimants: the plates converge. Continental crust is too
+//     buoyant to subduct, so it always overrides oceanic crust; between crust
+//     of the same kind the plate with the higher buoyancy rank overrides. The
+//     rank is per plate, so an ocean–ocean boundary subducts the same way along
+//     its whole length.
+//   - converging crust thickens the overriding plate: a share (`collision`,
+//     default 1: continental crust is conserved) of a continent's crust that
+//     meets it, or (`arc`) of a subducting ocean's as arc volcanism. The overlap only persists at the keyframe, so each
 //     keyframe interval adds one band of thickening along the boundary;
 //     plates_relax.wgsl spreads it into a mountain belt.
 //
@@ -79,7 +79,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         continental = max(continental, crust.x);
         let share = crust.z * select(params.arc, params.collision, crust.x > 0.5);
         gain += share;
-        let score = plates[k].colour.a;
+        let score = plates[k].colour.a + crust.x; // rank in [0, 1), +1 continental
         if (score > best_score) {
             best_score = score;
             winner = k;

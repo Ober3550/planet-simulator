@@ -87,9 +87,9 @@ const max_flexure_passes = 7;
 /// Must match `TerrainParams` in terrain_common.wgsl.
 pub const Params = extern struct {
     dt_years: f32 = 0,
-    k_erosion: f32 = 0,
+    k_erosion: f32 = 5e-8,
     m: f32 = 0.5,
-    kappa: f32 = 0,
+    kappa: f32 = 50,
     rain: f32 = 1,
     flow_scale: f32 = flow_scale,
     texel_area: f32 = 0,
@@ -99,7 +99,7 @@ pub const Params = extern struct {
     flags: u32 = 0,
     river_texels: f32 = 100,
     seed: u32 = 0,
-    _pad0: f32 = 0,
+    grey_knee: f32 = 300,
     roughness: f32 = 0,
     _pad: f32 = 0,
 };
@@ -110,6 +110,7 @@ comptime {
 
 pub const flag_land_only: u32 = 1;
 pub const flag_rivers: u32 = 2;
+const grey_mode_shift = 2;
 
 pub const Terrain = struct {
     grid: Grid,
@@ -142,6 +143,8 @@ pub const Terrain = struct {
     flex_pipeline: c.WGPUComputePipeline,
     isostasy_pipeline: c.WGPUComputePipeline,
     display_pipeline: c.WGPUComputePipeline,
+    hist_pipeline: c.WGPUComputePipeline,
+    hist_group: c.WGPUBindGroup,
     init_group: c.WGPUBindGroup,
     compose_group: c.WGPUBindGroup,
     fold_group: c.WGPUBindGroup,
@@ -195,6 +198,8 @@ pub const Terrain = struct {
             .flex_pipeline = gpu.computePipeline("terrain flex", shader(grid.kind, "terrain_flex.wgsl")),
             .isostasy_pipeline = gpu.computePipeline("terrain isostasy", shader(grid.kind, "terrain_isostasy.wgsl")),
             .display_pipeline = gpu.computePipeline("terrain display", shader(grid.kind, "terrain_display.wgsl")),
+            .hist_pipeline = gpu.computePipeline("terrain histogram", shader(grid.kind, "terrain_histogram.wgsl")),
+            .hist_group = undefined,
             .init_group = undefined,
             .compose_group = undefined,
             .fold_group = undefined,
@@ -234,7 +239,8 @@ pub const Terrain = struct {
         }
         for (&self.isostasy_groups, [_]c.WGPUBuffer{ self.load, self.smooth[0], self.smooth[1] }) |*g, smoothed|
             g.* = group(gpu, self.isostasy_pipeline, &.{ topo, .none, b(self.height_next), b(smoothed), b(self.height), b(self.delta), b(self.delta_thick) });
-        self.display_group = group(gpu, self.display_pipeline, &.{ topo, params, b(self.height), b(self.water), b(self.flow), b(plates.display) });
+        self.display_group = group(gpu, self.display_pipeline, &.{ topo, params, b(self.height), b(self.water), b(self.flow), b(plates.display), b(plates.cdf) });
+        self.hist_group = group(gpu, self.hist_pipeline, &.{ topo, .none, b(self.height), b(plates.hist) });
         return self;
     }
 
@@ -250,6 +256,8 @@ pub const Terrain = struct {
             self.accumulate_groups[0], self.accumulate_groups[1], self.erode_group, self.display_group,
         }) |g| c.wgpuBindGroupRelease(g);
         for (self.flex_groups ++ self.isostasy_groups) |g| c.wgpuBindGroupRelease(g);
+        c.wgpuBindGroupRelease(self.hist_group);
+        c.wgpuComputePipelineRelease(self.hist_pipeline);
         for (self.flex_strides) |buf| c.wgpuBufferRelease(buf);
         for ([_]c.WGPUComputePipeline{
             self.init_pipeline,       self.compose_pipeline, self.fold_pipeline,    self.fill_pipeline, self.route_pipeline,
@@ -404,9 +412,12 @@ pub const Terrain = struct {
     }
 
     /// Records the height layer into the plates' display buffer.
-    pub fn recordDisplay(self: *Terrain, gpu: *Gpu, encoder: c.WGPUCommandEncoder, options: plates_mod.DisplayOptions) void {
+    pub fn recordDisplay(self: *Terrain, gpu: *Gpu, encoder: c.WGPUCommandEncoder, plates: *Plates, options: plates_mod.DisplayOptions) void {
         self.params.grey_range = options.grey_range;
-        self.params.flags = (if (options.land_only) flag_land_only else 0) | (if (options.rivers) flag_rivers else 0);
+        self.params.grey_knee = options.grey_knee;
+        self.params.flags = (if (options.land_only) flag_land_only else 0) | (if (options.rivers) flag_rivers else 0) |
+            (@backingInt(options.grey_mode) << grey_mode_shift);
+        if (options.grey_mode == .equalised) plates.recordEqualise(encoder, self.hist_pipeline, self.hist_group);
         c.wgpuQueueWriteBuffer(gpu.queue, self.params_buffer, 0, &self.params, @sizeOf(Params));
         const pass = c.wgpuCommandEncoderBeginComputePass(encoder, null);
         gpu_mod.dispatchTiles(pass, self.display_pipeline, self.display_group, self.grid.n + 2 * plates_mod.halo, self.grid.tileCount());

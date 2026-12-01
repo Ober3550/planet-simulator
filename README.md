@@ -239,7 +239,7 @@ The atmosphere can also run on a coarser grid than the terrain (for example 10 �
 - **Ice–albedo feedback:** ice and snow reflect more sunlight, which cools the area further. This can produce ice ages when seasons or orbital cycles are enabled.
 
 ### Hydrology and fluvial erosion
-A first pass is implemented (`src/sim/terrain.zig`; see `docs/design-decisions.md`): depression filling, D8 routing, flow accumulation and implicit stream-power erosion with hillslope diffusion and flexural isostasy (eroded rock thins the crust), under uniform rain, on both topologies and coupled to tectonic uplift. The plan below goes further.
+A first pass is implemented (`src/sim/terrain.zig`; see `docs/design-decisions.md`, and `docs/terrain-progress.md` for measurements against Earth and open problems): depression filling, D8 routing, flow accumulation and implicit stream-power erosion with hillslope diffusion and flexural isostasy (eroded rock thins the crust), under uniform rain, on both topologies and coupled to tectonic uplift. The plan below goes further.
 - **Discharge `Q`:** precipitation minus evaporation, routed downhill and added up along the way (flow accumulation, using atomics or a multi-pass approach).
 - **Stream-power erosion:** `E = K · Q^m · S^n`, where `S` is slope, coupled to the tectonic uplift field (Cordonnier et al. 2016; Braun & Willett 2013).
 - **Shallow water and suspended sediment:** the pipe model (Mei et al. 2007) handles lakes, rivers and sediment carried in the water.
@@ -328,6 +328,9 @@ zig build run -- --capture out --capture-every 25     # save globe/net BMPs ever
 zig build run -- --torus --chunks 4 --tile-size 128   # flat wrapping world of 4x4 chunks of 128^2 texels
 zig build run -- --erosion                            # hydrology + erosion with the tectonics, heightmap view
 zig build run -- --layer height                       # start on a layer: plates, crust, age, speed, height
+zig build run -- --layer height --grey equalised      # height grey scale: linear, stretched (default), equalised
+zig build run -- --erosion --bench 200 --dump out/w   # run 100 Myr, then dump the fields for:
+python3 tools/compare.py out/w                        # compare with Earth's relief (ETOPO1, downloaded once)
 zig build run -- --rotation-test                      # icosphere topology check (rotating stripes)
 zig build run -Doptimize=ReleaseFast -- --bench 400   # GPU timings per kernel and per iteration, then exit
 zig build test                                        # pure-Zig unit tests (topology maths, plate generation)
@@ -345,14 +348,14 @@ Dependencies are pinned in `build.zig.zon` and fetched by `zig build`:
 ### Controls
 Run controls (iterations, Run/Step/Restart, progress) sit above four tabs:
 - **World:** seed, topology (sphere or flat torus), tile/chunk size, chunks per side, and planet radius or world width. Changing topology or resolution rebuilds the world.
-- **Tectonics:** plate count, warp, continent level, speed scale, Myr per iteration, mountain building (collision, arc volcanism, belt spreading, max crust), and the layers (plates, crust, age, speed, height) and overlays.
-- **Hydrology:** terrain Off / With tectonics / Erosion only, reset from crust, erosion settings (steps per iteration, erodibility K, area exponent m, hillslope diffusion, rain, flexure, roughness) and the heightmap display (white-at height, land only, rivers and lakes). The Height layer shows the eroded terrain black (low) to white (high) whenever the terrain is on, and the crust's own elevation when it is off.
+- **Tectonics:** plate count, warp, continental crust %, speed scale, Myr per iteration, mountain building (collision, arc volcanism, belt spreading, max crust), and the layers (plates, crust, age, speed, height) and overlays.
+- **Hydrology:** terrain Off / With tectonics / Erosion only, reset from crust, erosion settings (steps per iteration, erodibility K, area exponent m, hillslope diffusion, rain, flexure, roughness) and the heightmap display (grey scale: linear, stretched or equalised; white-at height, detail near sea level, land only, rivers and lakes). The Height layer shows the eroded terrain black (low) to white (high) whenever the terrain is on, and the crust's own elevation when it is off.
 - **View:** globe shape and tile edges, or (torus) chunk edges and map reset; Reset layout.
 
 On the torus, the main view is a map that wraps seamlessly: drag to pan, scroll to zoom. The bottom view shows the whole world with its chunk grid.
 
 ### Runs: seed and iteration count
-A plate run is fully determined by its **world** (topology, resolution, size), its **seed**, its generation settings (plate count, warp, continent level, speed scale, Myr per iteration) and the **number of iterations** run. The same inputs always produce the same world, independent of how many iterations are run per frame. The app stops when it reaches the iteration count; raising the count continues the same run.
+A plate run is fully determined by its **world** (topology, resolution, size), its **seed**, its generation settings (plate count, warp, continental crust %, speed scale, Myr per iteration) and the **number of iterations** run. The same inputs always produce the same world, independent of how many iterations are run per frame. The app stops when it reaches the iteration count; raising the count continues the same run.
 
 ---
 
