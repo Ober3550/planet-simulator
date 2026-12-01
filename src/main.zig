@@ -67,7 +67,7 @@ fn titles(kind: plates_mod.Kind) Titles {
 
 /// Texel bytes across all plate and terrain fields (see fieldBytes).
 const plate_bytes_per_texel = 48;
-const terrain_bytes_per_texel = 32;
+const terrain_bytes_per_texel = 48;
 
 const usage =
     \\options:
@@ -78,7 +78,7 @@ const usage =
     \\  --paused                 start paused
     \\  --torus                  flat torus world instead of the sphere
     \\  --chunks N               torus chunks per side (default 4)
-    \\  --tile-size N            texels per tile/chunk side (default 512 sphere, 256 torus)
+    \\  --tile-size N            texels per tile/chunk side (default 256 sphere, 128 torus)
     \\  --erosion                run hydrology and erosion with the tectonics; show the heightmap
     \\  --layer NAME             display layer: plates, crust, age, speed, height
     \\  --frames N               quit after N frames (smoke tests)
@@ -174,9 +174,9 @@ fn parseArgs(args: []const [:0]const u8) !Options {
 
 fn optionsGrid(o: Options) Grid {
     return if (o.torus)
-        .{ .kind = .torus, .n = o.tile_size orelse 256, .tiles_per_side = o.chunks }
+        .{ .kind = .torus, .n = o.tile_size orelse 128, .tiles_per_side = o.chunks }
     else
-        .{ .kind = .sphere, .n = o.tile_size orelse 512 };
+        .{ .kind = .sphere, .n = o.tile_size orelse 256 };
 }
 
 /// The simulation driving the views.
@@ -583,12 +583,12 @@ fn drawWorldTab(sim: *Plates, pu: *PlateUi) void {
     c.igSeparatorText("Topology");
     var kind: c_int = @backingInt(pu.grid.kind);
     if (c.igRadioButton_IntPtr("Sphere (icosphere)", &kind, @backingInt(plates_mod.Kind.sphere))) {
-        pu.grid = .{ .kind = .sphere, .n = 512 };
+        pu.grid = .{ .kind = .sphere, .n = 256 };
         pu.rebuild = true;
     }
     c.igSameLine(0, -1);
     if (c.igRadioButton_IntPtr("Flat torus (chunks)", &kind, @backingInt(plates_mod.Kind.torus))) {
-        pu.grid = .{ .kind = .torus, .n = 256, .tiles_per_side = 4 };
+        pu.grid = .{ .kind = .torus, .n = 128, .tiles_per_side = 4 };
         pu.rebuild = true;
     }
 
@@ -730,8 +730,8 @@ fn drawHydrologyTab(sim: *const Plates, pu: *PlateUi) void {
     _ = c.igSliderFloat("Area exponent m", &tc.m, 0.3, 0.7, "%.2f", 0);
     _ = c.igSliderFloat("Hillslope diffusion", &tc.kappa, 0, 1000, "%.0f m2/yr", c.ImGuiSliderFlags_Logarithmic);
     _ = c.igSliderFloat("Rain", &tc.rain, 0.05, 1, "%.2f", 0);
-    _ = c.igSliderFloat("Isostatic rebound", &tc.rebound, 0, 0.85, "%.2f", 0);
-    c.igSetItemTooltip("Share of eroded rock replaced by the crust floating up. ~0.8 is Airy isostasy.");
+    _ = c.igSliderFloat("Flexure (km)", &tc.flexure_km, 0, 200, "%.0f", 0);
+    c.igSetItemTooltip("Width over which the plate's stiffness holds up a load before the crust floats up\nunder it (isostasy). 0 is local Airy isostasy. Eroded rock thins the crust.");
     _ = c.igSliderFloat("Roughness (m)", &tc.roughness, 0, 600, "%.0f", 0);
     c.igSetItemTooltip("Fine relief added when the terrain is reset. Applies on release.");
     if (c.igIsItemDeactivatedAfterEdit()) pu.reset_terrain = true;

@@ -5,8 +5,14 @@
 // Fields, one per texel (halos unused except by the display):
 //   height   the surface, metres: crust elevation + the offset the crust
 //            carries (crust.w) + `delta`
-//   delta    erosion since the last plate keyframe, fixed in space; folded
-//            into crust.w at each keyframe so it then moves with the plates
+//   delta    surface change since the last plate keyframe, fixed in space;
+//            folded into the crust at each keyframe so it then moves with
+//            the plates
+//   delta_thick  the isostatically compensated part of the load change
+//            since the keyframe (metres of rock, negative where eroded),
+//            folded into the crust's thickness at each keyframe
+//   load     the change in surface load (metres of rock) made by the
+//            current erosion step, and its flexural smoothing
 //   water    water surface: the height with depressions filled to their spill
 //            point (Planchon & Darboux 2001). water > height means a lake;
 //            `unknown_water` means not drained yet (just reset).
@@ -28,7 +34,7 @@ struct TerrainParams {
     flags: u32,          // display: bit 0 land only, bit 1 rivers and lakes
     river_texels: f32,   // rivers overlay: drainage (in texels) where a river starts
     seed: u32,
-    rebound: f32,        // isostatic rebound: share of eroded thickness the crust floats back up
+    _pad0: f32,
     roughness: f32,      // metres of fine-scale relief added at reset
     _pad: f32,
 }

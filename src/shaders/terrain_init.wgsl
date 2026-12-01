@@ -1,7 +1,7 @@
 // Starts the terrain from the tectonic state. The crust's terrain offset
 // (crust.w, in both the keyframe and the current crust) is set to fine-scale
 // fractal roughness on land, more of it on higher ground, for erosion to work
-// on; `delta` is cleared and the height composed. The water surface starts at
+// on; `delta` and `delta_thick` are cleared and the height composed. The water surface starts at
 // sea level over the sea and "unknown" on land, so terrain_fill.wgsl can lower
 // it to each depression's spill point. Discharge starts at zero.
 
@@ -11,6 +11,7 @@
 @group(0) @binding(5) var<storage, read_write> water: array<f32>;
 @group(0) @binding(6) var<storage, read_write> flow: array<u32>;
 @group(0) @binding(7) var<storage, read_write> delta: array<f32>;
+@group(0) @binding(8) var<storage, read_write> delta_thick: array<f32>;
 
 fn roughness(p: vec3f, base: f32) -> f32 {
     if (is_sea(base)) {
@@ -40,6 +41,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let h = surface_elevation(c);
     height[i] = h;
     delta[i] = 0.0;
+    delta_thick[i] = 0.0;
     water[i] = select(unknown_water, sea_level_m, is_sea(h));
     flow[i] = 0u;
 }

@@ -8,13 +8,15 @@
 //!     on the water surface;
 //!   - flow accumulation (Jacobi passes with integer atomics, deterministic):
 //!     discharge, from uniform rain for now;
-//!   - stream-power erosion (E = K·A^m·S, implicit) plus hillslope diffusion,
-//!     with isostatic rebound.
-//! The height is composed from the crust: its isostatic elevation, plus a
-//! terrain offset the crust carries in `crust.w` (so erosion moves with the
-//! plates, exactly like crust age), plus `delta`, the erosion since the last
-//! plate keyframe, which is fixed in space and folded into `crust.w` at each
-//! keyframe. Coupled to running tectonics, each tectonic iteration re-composes
+//!   - stream-power erosion (E = K·A^m·S, implicit) plus hillslope diffusion;
+//!   - flexural isostasy: the crust floats up under the smoothed load
+//!     removed, and the compensated part thins the crust.
+//! The height is composed from the crust: its isostatic elevation (from its
+//! thickness), plus a terrain offset the crust carries in `crust.w`, plus
+//! `delta`, the surface change since the last plate keyframe, which is fixed
+//! in space. At each keyframe `delta` and `delta_thick` are folded into the
+//! crust's offset and thickness, so the terrain moves with the plates exactly
+//! like crust age. Coupled to running tectonics, each tectonic iteration re-composes
 //! the height, then erodes for the same simulated time in
 //! `steps_per_iteration` steps.
 //!
@@ -58,8 +60,10 @@ pub const Config = struct {
     kappa: f32 = 50,
     /// Runoff per texel, 0..1.
     rain: f32 = 1,
-    /// Share of eroded thickness the crust floats back up (0 none, ~0.8 Airy).
-    rebound: f32 = 0.75,
+    /// Flexural length scale (km): the Gaussian sigma over which the crust
+    /// supports a load before isostasy compensates it. 0 is local Airy
+    /// isostasy. ~60 km matches an elastic thickness of ~25 km.
+    flexure_km: f32 = 60,
     /// Metres of fine-scale relief added at reset.
     roughness: f32 = 150,
     /// Gradient imposed across filled depressions (also sets how fast a lake
@@ -76,6 +80,9 @@ const reset_fill_passes = 128;
 /// Fixed-point units of flow per texel of rain. 64 × 5.3 M texels (sphere at
 /// 512²) fits in a u32 with room to spare.
 const flow_scale = 64;
+/// Cap on flexure blur passes per step; strides 1, 2, …, 64 reach a sigma of
+/// ~52 texels.
+const max_flexure_passes = 7;
 
 /// Must match `TerrainParams` in terrain_common.wgsl.
 pub const Params = extern struct {
@@ -92,7 +99,7 @@ pub const Params = extern struct {
     flags: u32 = 0,
     river_texels: f32 = 100,
     seed: u32 = 0,
-    rebound: f32 = 0,
+    _pad0: f32 = 0,
     roughness: f32 = 0,
     _pad: f32 = 0,
 };
@@ -117,8 +124,13 @@ pub const Terrain = struct {
     receiver: c.WGPUBuffer,
     flow: c.WGPUBuffer,
     flow_next: c.WGPUBuffer,
-    /// Erosion since the last plate keyframe, fixed in space (m).
+    /// Surface change since the last plate keyframe, fixed in space (m).
     delta: c.WGPUBuffer,
+    /// Compensated load change since the keyframe (m of rock): crust thickness.
+    delta_thick: c.WGPUBuffer,
+    /// The current step's load change, and its flexural smoothing (ping-pong).
+    load: c.WGPUBuffer,
+    smooth: [2]c.WGPUBuffer,
 
     init_pipeline: c.WGPUComputePipeline,
     compose_pipeline: c.WGPUComputePipeline,
@@ -127,6 +139,8 @@ pub const Terrain = struct {
     route_pipeline: c.WGPUComputePipeline,
     accumulate_pipeline: c.WGPUComputePipeline,
     erode_pipeline: c.WGPUComputePipeline,
+    flex_pipeline: c.WGPUComputePipeline,
+    isostasy_pipeline: c.WGPUComputePipeline,
     display_pipeline: c.WGPUComputePipeline,
     init_group: c.WGPUBindGroup,
     compose_group: c.WGPUBindGroup,
@@ -136,6 +150,13 @@ pub const Terrain = struct {
     route_group: c.WGPUBindGroup,
     accumulate_groups: [2]c.WGPUBindGroup,
     erode_group: c.WGPUBindGroup,
+    /// Per blur pass k: its stride (a vec4i uniform), and its bind group:
+    /// pass 0 reads load, then the passes ping-pong smooth[0] and smooth[1].
+    flex_strides: [max_flexure_passes]c.WGPUBuffer,
+    flex_groups: [max_flexure_passes]c.WGPUBindGroup,
+    flex_passes: u32 = 0,
+    /// Isostasy reading the smoothed load from load (no flexure), smooth[0], smooth[1].
+    isostasy_groups: [3]c.WGPUBindGroup,
     display_group: c.WGPUBindGroup,
 
     steps: u64 = 0,
@@ -160,7 +181,10 @@ pub const Terrain = struct {
             .receiver = gpu.buffer("receiver", storage, texels * 4),
             .flow = gpu.buffer("flow", storage, texels * 4),
             .flow_next = gpu.buffer("flow next", storage, texels * 4),
-            .delta = gpu.buffer("erosion since keyframe", storage, texels * 4),
+            .delta = gpu.buffer("terrain change since keyframe", storage, texels * 4),
+            .delta_thick = gpu.buffer("thickness change since keyframe", storage, texels * 4),
+            .load = gpu.buffer("load change", storage, texels * 4),
+            .smooth = .{ gpu.buffer("smoothed load a", storage, texels * 4), gpu.buffer("smoothed load b", storage, texels * 4) },
             .init_pipeline = gpu.computePipeline("terrain init", shader(grid.kind, "terrain_init.wgsl")),
             .compose_pipeline = gpu.computePipeline("terrain compose", shader(grid.kind, "terrain_compose.wgsl")),
             .fold_pipeline = gpu.computePipeline("terrain fold", shader(grid.kind, "terrain_fold.wgsl")),
@@ -168,6 +192,8 @@ pub const Terrain = struct {
             .route_pipeline = gpu.computePipeline("terrain route", shader(grid.kind, "terrain_route.wgsl")),
             .accumulate_pipeline = gpu.computePipeline("terrain accumulate", shader(grid.kind, "terrain_accumulate.wgsl")),
             .erode_pipeline = gpu.computePipeline("terrain erode", shader(grid.kind, "terrain_erode.wgsl")),
+            .flex_pipeline = gpu.computePipeline("terrain flex", shader(grid.kind, "terrain_flex.wgsl")),
+            .isostasy_pipeline = gpu.computePipeline("terrain isostasy", shader(grid.kind, "terrain_isostasy.wgsl")),
             .display_pipeline = gpu.computePipeline("terrain display", shader(grid.kind, "terrain_display.wgsl")),
             .init_group = undefined,
             .compose_group = undefined,
@@ -176,6 +202,9 @@ pub const Terrain = struct {
             .route_group = undefined,
             .accumulate_groups = undefined,
             .erode_group = undefined,
+            .flex_strides = undefined,
+            .flex_groups = undefined,
+            .isostasy_groups = undefined,
             .display_group = undefined,
         };
         const topo: Gpu.Binding = .{ .buffer = plates.topology };
@@ -185,9 +214,9 @@ pub const Terrain = struct {
                 return .{ .buffer = buf };
             }
         }.of;
-        self.init_group = group(gpu, self.init_pipeline, &.{ topo, params, b(plates.cur_crust), b(plates.key_crust), b(self.height), b(self.water), b(self.flow), b(self.delta) });
+        self.init_group = group(gpu, self.init_pipeline, &.{ topo, params, b(plates.cur_crust), b(plates.key_crust), b(self.height), b(self.water), b(self.flow), b(self.delta), b(self.delta_thick) });
         self.compose_group = group(gpu, self.compose_pipeline, &.{ topo, .none, b(plates.cur_crust), b(self.delta), b(self.height), b(self.water) });
-        self.fold_group = group(gpu, self.fold_pipeline, &.{ topo, .none, b(plates.cur_crust), b(plates.key_crust), b(self.delta) });
+        self.fold_group = group(gpu, self.fold_pipeline, &.{ topo, .none, b(plates.cur_crust), b(plates.key_crust), b(self.delta), b(self.delta_thick) });
         self.fill_groups = .{
             group(gpu, self.fill_pipeline, &.{ topo, params, b(self.height), b(self.water), b(self.water_next) }),
             group(gpu, self.fill_pipeline, &.{ topo, params, b(self.height), b(self.water_next), b(self.water) }),
@@ -197,7 +226,14 @@ pub const Terrain = struct {
             group(gpu, self.accumulate_pipeline, &.{ topo, params, b(self.height), b(self.receiver), b(self.flow), b(self.flow_next) }),
             group(gpu, self.accumulate_pipeline, &.{ topo, params, b(self.height), b(self.receiver), b(self.flow_next), b(self.flow) }),
         };
-        self.erode_group = group(gpu, self.erode_pipeline, &.{ topo, params, b(self.height), b(self.water), b(self.receiver), b(self.flow), b(self.height_next), b(self.delta) });
+        self.erode_group = group(gpu, self.erode_pipeline, &.{ topo, params, b(self.height), b(self.water), b(self.receiver), b(self.flow), b(self.height_next), b(self.load) });
+        for (&self.flex_strides, &self.flex_groups, 0..) |*stride, *g, k| {
+            stride.* = gpu.buffer("flexure stride", c.WGPUBufferUsage_Uniform | c.WGPUBufferUsage_CopyDst, 16);
+            const src = if (k == 0) self.load else self.smooth[(k + 1) % 2];
+            g.* = group(gpu, self.flex_pipeline, &.{ topo, .none, b(src), b(self.smooth[k % 2]), b(stride.*) });
+        }
+        for (&self.isostasy_groups, [_]c.WGPUBuffer{ self.load, self.smooth[0], self.smooth[1] }) |*g, smoothed|
+            g.* = group(gpu, self.isostasy_pipeline, &.{ topo, .none, b(self.height_next), b(smoothed), b(self.height), b(self.delta), b(self.delta_thick) });
         self.display_group = group(gpu, self.display_pipeline, &.{ topo, params, b(self.height), b(self.water), b(self.flow), b(plates.display) });
         return self;
     }
@@ -213,19 +249,22 @@ pub const Terrain = struct {
             self.init_group,           self.compose_group,        self.fold_group,  self.fill_groups[0], self.fill_groups[1], self.route_group,
             self.accumulate_groups[0], self.accumulate_groups[1], self.erode_group, self.display_group,
         }) |g| c.wgpuBindGroupRelease(g);
+        for (self.flex_groups ++ self.isostasy_groups) |g| c.wgpuBindGroupRelease(g);
+        for (self.flex_strides) |buf| c.wgpuBufferRelease(buf);
         for ([_]c.WGPUComputePipeline{
             self.init_pipeline,       self.compose_pipeline, self.fold_pipeline,    self.fill_pipeline, self.route_pipeline,
-            self.accumulate_pipeline, self.erode_pipeline,   self.display_pipeline,
+            self.accumulate_pipeline, self.erode_pipeline,   self.display_pipeline, self.flex_pipeline, self.isostasy_pipeline,
         }) |p| c.wgpuComputePipelineRelease(p);
         for ([_]c.WGPUBuffer{
             self.params_buffer, self.height, self.height_next, self.water, self.water_next,
             self.receiver,      self.flow,   self.flow_next,   self.delta,
+            self.delta_thick,   self.load,   self.smooth[0],   self.smooth[1],
         }) |buf| c.wgpuBufferRelease(buf);
     }
 
     pub fn fieldBytes(self: *const Terrain) u64 {
         var total: u64 = 0;
-        for ([_]c.WGPUBuffer{ self.height, self.height_next, self.water, self.water_next, self.receiver, self.flow, self.flow_next, self.delta }) |buf|
+        for ([_]c.WGPUBuffer{ self.height, self.height_next, self.water, self.water_next, self.receiver, self.flow, self.flow_next, self.delta, self.delta_thick, self.load, self.smooth[0], self.smooth[1] }) |buf|
             total += c.wgpuBufferGetSize(buf);
         return total;
     }
@@ -251,9 +290,40 @@ pub const Terrain = struct {
         self.params.km_per_unit = @floatCast(km);
         self.params.min_slope = self.config.min_slope;
         self.params.seed = plates.config.seed;
-        self.params.rebound = self.config.rebound;
         self.params.roughness = self.config.roughness;
         c.wgpuQueueWriteBuffer(gpu.queue, self.params_buffer, 0, &self.params, @sizeOf(Params));
+        self.writeFlexure(gpu);
+    }
+
+    /// Blur strides approximating a Gaussian of variance `variance` texels²:
+    /// strides 1, 2, 4, … while they fit (each adds stride² / 2), then one
+    /// pass for the remainder. Returns the number of passes.
+    pub fn flexurePlan(variance: f32, strides: *[max_flexure_passes]i32) u32 {
+        var acc: f32 = 0;
+        var count: u32 = 0;
+        var s: f32 = 1;
+        while (count < max_flexure_passes and acc + 0.5 * s * s <= variance) : (s *= 2) {
+            strides[count] = @intFromFloat(s);
+            acc += 0.5 * s * s;
+            count += 1;
+        }
+        const rest = variance - acc;
+        if (count < max_flexure_passes and rest > 0.25) {
+            strides[count] = @intFromFloat(@max(1, @round(@sqrt(2 * rest))));
+            count += 1;
+        }
+        return count;
+    }
+
+    fn writeFlexure(self: *Terrain, gpu: *Gpu) void {
+        const texel_km = @sqrt(self.params.texel_area) / 1000;
+        const r = if (texel_km > 0) self.config.flexure_km / texel_km else 0;
+        var strides: [max_flexure_passes]i32 = undefined;
+        self.flex_passes = flexurePlan(r * r, &strides);
+        for (strides[0..self.flex_passes], self.flex_strides[0..self.flex_passes]) |stride, buf| {
+            const v = [4]i32{ stride, 0, 0, 0 };
+            c.wgpuQueueWriteBuffer(gpu.queue, buf, 0, &v, @sizeOf(@TypeOf(v)));
+        }
     }
 
     /// Restarts the terrain from the current crust.
@@ -309,17 +379,23 @@ pub const Terrain = struct {
     pub fn advance(self: *Terrain, gpu: *Gpu, plates: *const Plates, count: u32) void {
         if (count == 0) return;
         self.writeParams(gpu, plates);
+        const flex = self.flex_passes;
         const encoder = c.wgpuDeviceCreateCommandEncoder(gpu.device, null);
         defer c.wgpuCommandEncoderRelease(encoder);
         for (0..count) |_| {
             // Erode with the current drainage, then bring the water, routing
             // and discharge up to date with the new height (so the display
             // and the next step both see a consistent state).
+            // Then the crust responds to the load change, smoothed over
+            // the flexural length, which also replaces the height.
             const pass = c.wgpuCommandEncoderBeginComputePass(encoder, null);
             self.dispatch(pass, self.erode_pipeline, self.erode_group);
+            for (self.flex_groups[0..flex]) |g| self.dispatch(pass, self.flex_pipeline, g);
+            // The last pass wrote smooth[(flex − 1) % 2]; isostasy group 0 reads load.
+            const result: usize = if (flex == 0) 0 else 1 + (flex - 1) % 2;
+            self.dispatch(pass, self.isostasy_pipeline, self.isostasy_groups[result]);
             c.wgpuComputePassEncoderEnd(pass);
             c.wgpuComputePassEncoderRelease(pass);
-            c.wgpuCommandEncoderCopyBufferToBuffer(encoder, self.height_next, 0, self.height, 0, c.wgpuBufferGetSize(self.height));
             self.recordHydrology(encoder, fill_passes);
             self.steps += 1;
             self.years += self.params.dt_years;
@@ -348,3 +424,14 @@ pub const Terrain = struct {
         c.wgpuQueueSubmit(gpu.queue, 1, &commands);
     }
 };
+
+test "flexure plan matches the target variance" {
+    var strides: [max_flexure_passes]i32 = undefined;
+    try std.testing.expectEqual(@as(u32, 0), Terrain.flexurePlan(0, &strides));
+    for ([_]f32{ 1, 4.6, 18.4, 100, 400 }) |v| {
+        const count = Terrain.flexurePlan(v, &strides);
+        var acc: f32 = 0;
+        for (strides[0..count]) |s| acc += 0.5 * @as(f32, @floatFromInt(s * s));
+        try std.testing.expect(@abs(acc - v) <= 0.35 * v);
+    }
+}

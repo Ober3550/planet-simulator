@@ -149,7 +149,7 @@ Every topology exposes the same per-texel interface, so kernels never special-ca
 | `area / metric` | Texel area and scale factors, used to correct the distortion that remains |
 
 ### Flat torus (Minecraft-style) — implemented
-- A square world that wraps on both axes, stored as a **T×T grid of square chunks** of n×n texels (default 4×4 chunks of 256²). Chunks play the role of the icosphere's tiles: same halo, same storage and indexing, and the natural unit for paging a very large world later.
+- A square world that wraps on both axes, stored as a **T×T grid of square chunks** of n×n texels (default 4×4 chunks of 128²). Chunks play the role of the icosphere's tiles: same halo, same storage and indexing, and the natural unit for paging a very large world later.
 - Identity frame and uniform area, so it is the reference case for checking kernels.
 - Noise is made periodic (the gradient lattice wraps), so plates, continents and boundaries continue seamlessly across the world's edge.
 - Shape parameters are scaled by √(4π) so a torus of area 1 looks like the unit sphere for the same settings; `Width (km)` sets the physical size (plate speeds are in km/Myr on both worlds).
@@ -239,7 +239,7 @@ The atmosphere can also run on a coarser grid than the terrain (for example 10 �
 - **Ice–albedo feedback:** ice and snow reflect more sunlight, which cools the area further. This can produce ice ages when seasons or orbital cycles are enabled.
 
 ### Hydrology and fluvial erosion
-A first pass is implemented (`src/sim/terrain.zig`; see `docs/design-decisions.md`): depression filling, D8 routing, flow accumulation and implicit stream-power erosion with hillslope diffusion and isostatic rebound, under uniform rain, on both topologies and coupled to tectonic uplift. The plan below goes further.
+A first pass is implemented (`src/sim/terrain.zig`; see `docs/design-decisions.md`): depression filling, D8 routing, flow accumulation and implicit stream-power erosion with hillslope diffusion and flexural isostasy (eroded rock thins the crust), under uniform rain, on both topologies and coupled to tectonic uplift. The plan below goes further.
 - **Discharge `Q`:** precipitation minus evaporation, routed downhill and added up along the way (flow accumulation, using atomics or a multi-pass approach).
 - **Stream-power erosion:** `E = K · Q^m · S^n`, where `S` is slope, coupled to the tectonic uplift field (Cordonnier et al. 2016; Braun & Willett 2013).
 - **Shallow water and suspended sediment:** the pipe model (Mei et al. 2007) handles lakes, rivers and sediment carried in the water.
@@ -325,7 +325,7 @@ zig build run -- --seed 42 --plates 20 --iterations 1000
 zig build run -- --myr-per-iteration 1 --paused       # 1 Myr per iteration, start paused
 zig build run -- --frames 300                         # smoke test: quit after 300 frames, log the run
 zig build run -- --capture out --capture-every 25     # save globe/net BMPs every 25 Myr
-zig build run -- --torus --chunks 4 --tile-size 256   # flat wrapping world of 4x4 chunks of 256^2 texels
+zig build run -- --torus --chunks 4 --tile-size 128   # flat wrapping world of 4x4 chunks of 128^2 texels
 zig build run -- --erosion                            # hydrology + erosion with the tectonics, heightmap view
 zig build run -- --layer height                       # start on a layer: plates, crust, age, speed, height
 zig build run -- --rotation-test                      # icosphere topology check (rotating stripes)
@@ -346,7 +346,7 @@ Dependencies are pinned in `build.zig.zon` and fetched by `zig build`:
 Run controls (iterations, Run/Step/Restart, progress) sit above four tabs:
 - **World:** seed, topology (sphere or flat torus), tile/chunk size, chunks per side, and planet radius or world width. Changing topology or resolution rebuilds the world.
 - **Tectonics:** plate count, warp, continent level, speed scale, Myr per iteration, mountain building (collision, arc volcanism, belt spreading, max crust), and the layers (plates, crust, age, speed, height) and overlays.
-- **Hydrology:** terrain Off / With tectonics / Erosion only, reset from crust, erosion settings (steps per iteration, erodibility K, area exponent m, hillslope diffusion, rain, isostatic rebound, roughness) and the heightmap display (white-at height, land only, rivers and lakes). The Height layer shows the eroded terrain black (low) to white (high) whenever the terrain is on, and the crust's own elevation when it is off.
+- **Hydrology:** terrain Off / With tectonics / Erosion only, reset from crust, erosion settings (steps per iteration, erodibility K, area exponent m, hillslope diffusion, rain, flexure, roughness) and the heightmap display (white-at height, land only, rivers and lakes). The Height layer shows the eroded terrain black (low) to white (high) whenever the terrain is on, and the crust's own elevation when it is off.
 - **View:** globe shape and tile edges, or (torus) chunk edges and map reset; Reset layout.
 
 On the torus, the main view is a map that wraps seamlessly: drag to pan, scroll to zoom. The bottom view shows the whole world with its chunk grid.

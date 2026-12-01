@@ -6,17 +6,16 @@
 //   h' = (h + F · base) / (1 + F),   F = K · dt · A^m / distance
 // which is stable for any time step and never cuts below the base level.
 // Lakes (water above the bed) do not erode. Then linear diffusion, κ∇²h,
-// smooths hillslopes; its step is clamped to stay stable. The whole change is
-// scaled by 1 − rebound (isostasy): the crust floats back up where load is
-// removed and sinks where it is added. Scaling only the lowering would make
-// diffusion, which moves material downhill, add mass every step.
+// smooths hillslopes; its step is clamped to stay stable. The change is the
+// step's surface load change (`load`); terrain_isostasy.wgsl then lets the
+// crust respond to it.
 
 @group(0) @binding(2) var<storage, read> height: array<f32>;
 @group(0) @binding(3) var<storage, read> water: array<f32>;
 @group(0) @binding(4) var<storage, read> receiver: array<u32>;
 @group(0) @binding(5) var<storage, read> flow: array<u32>;
 @group(0) @binding(6) var<storage, read_write> dst: array<f32>;
-@group(0) @binding(7) var<storage, read_write> delta: array<f32>;
+@group(0) @binding(7) var<storage, read_write> load: array<f32>;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -29,6 +28,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let h = height[i];
     if (is_sea(h)) {
         dst[i] = h;
+        load[i] = 0.0;
         return;
     }
     let f = topo_frame(id.z, texel_st(xy));
@@ -57,7 +57,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
     let rate = min(params.kappa * params.dt_years, 0.1 * min_d2);
     h_new += rate * 0.5 * lap;
-    h_new = h + (h_new - h) * (1.0 - params.rebound);
     dst[i] = h_new;
-    delta[i] += h_new - h;
+    load[i] = h_new - h;
 }

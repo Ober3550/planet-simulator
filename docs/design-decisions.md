@@ -191,14 +191,17 @@ lakes in blue.
   moves with the continents. It is sampled *bilinearly* at the departure
   point: nearest sampling made it jump by a texel's relief as plates crept,
   which on 20 km texels in mountains is hundreds of metres, and each jump
-  dug a pit. `delta` is erosion since the keyframe, fixed in space, and is
-  folded into `crust.w` (current and keyframe) at each keyframe
-  (`terrain_fold`). Erosion offsets fixed in space alone tore the terrain as
-  continents slid under them.
+  dug a pit. `delta` is the surface change since the keyframe, fixed in
+  space. At each keyframe (`terrain_fold`) it is folded into the crust
+  (current and keyframe): the compensated load change since the keyframe
+  (`delta_thick`) into the thickness, and the rest into `crust.w`, so the
+  height does not jump. Erosion offsets fixed in space alone tore the terrain
+  as continents slid under them.
 - **Coupled step** (per tectonic iteration): plates move → fold if keyframe →
   `terrain_compose` → `steps_per_iteration` erosion steps covering the same
   time. "Erosion only" freezes the plates and runs just the erosion steps.
-- **Erosion step:** `terrain_erode`, then the hydrology is brought up to date
+- **Erosion step:** `terrain_erode`, flexural isostasy (`terrain_flex`,
+  `terrain_isostasy`), then the hydrology is brought up to date
   with the new height, so the display and next step see a consistent state
   (filling before eroding showed every steep slope that had just eroded as a
   "lake").
@@ -214,17 +217,40 @@ lakes in blue.
   - **Erosion:** stream power `dh/dt = −K·A^m·S` (n = 1), implicit against the
     receiver's water surface: `h' = (h + F·base)/(1 + F)`, stable for any
     step and never below base level; lakes do not erode. Then linear
-    hillslope diffusion (clamped stable). The whole change is scaled by
-    `1 − rebound` (isostasy). Scaling only the lowering made diffusion add
-    mass every step: heights reached 48 km.
-- **Defaults** (K 5e-8, m 0.5, κ 50 m²/yr, rebound 0.75, 2 steps of 250 kyr
+    hillslope diffusion (clamped stable). The change is the step's load
+    change L (metres of rock).
+  - **Flexural isostasy:** with G(L) a Gaussian blur of L over the flexural
+    length (`flexure_km`, sigma; default 60 km, an elastic thickness of
+    ~25 km), the surface becomes `h + L − 0.85·G(L)` and G(L) is recorded as
+    crust thickness change. A broad load is compensated like Airy isostasy
+    (15% of the rock removed shows as lowering, and the crust thins), a
+    narrow valley is cut at nearly full depth, and the regional unloading
+    lifts the peaks beside it (Molnar & England 1990). 0 km is local Airy
+    isostasy. G is a dilated ("à trous") 3×3 binomial blur with strides 1,
+    2, 4, … plus one remainder pass: ~log4(3r²) passes for sigma r texels.
+    Plain repeated passes needed 2r² passes, 25 ms/step at 512² on the
+    sphere. This replaced a `rebound` factor that scaled every change by
+    0.25; the earlier version scaled only the lowering, so diffusion added
+    mass every step and heights reached 48 km.
+    Because G is computed from each step's L and recorded, nothing drifts:
+    the surface is always the isostatic response to the rock actually
+    moved. Thickness change also spreads to sea texels within the flexural
+    length of an eroding coast (the mass is conserved, its position only
+    approximately).
+- **Defaults** (K 5e-8, m 0.5, κ 50 m²/yr, flexure 60 km, 2 steps of 250 kyr
   per 0.5 Myr iteration) keep orogens for tens of Myr. K 2e-7 flattened the
   continents within ~20 Myr into plains with parallel D8 rivers.
-- **Cost** (M1 Pro): ~1.2 ms per erosion step on the default torus
-  (4 × 4 × 256²), ~4.6 ms on the sphere (10 × 512²). Coupled at 2 steps per
-  iteration: 6 ms/iteration torus, 15 ms sphere.
+- **Resolution:** the defaults are now a coarse 10 × 256² sphere (~28 km
+  texels) and 4 × 4 × 128² torus (~39 km), since this grid is meant to carry
+  the long coupled history; fine detail is the job of a later
+  high-resolution pass (see the coupling notes below).
+- **Cost** (M1 Pro, 2 steps per iteration): torus 4 × 4 × 128², 1.2 ms per
+  erosion step, 2.7 ms/iteration; sphere 10 × 256², 3.1 ms per step,
+  7.8 ms/iteration; sphere 10 × 512², 12.7 ms per step. Flexure is ~0.6 ms of
+  the 256² sphere step, and ~2.7 ms at 512².
 - **Known limits:** uniform rain; no sediment transport or deposition (eroded
-  rock vanishes, the sea floor never fills); `delta` smears by up to the
+  rock vanishes, the sea floor never fills); erosion keeps lowering coasts
+  towards sea level, so with no deposition continents slowly shrink; `delta` smears by up to the
   keyframe distance (~6 texels) before it is folded; D8 routing.
   `--bench N --erosion --dump FILE` writes `FILE.height/.water/.flow/.crust`
   for offline checks.
@@ -269,8 +295,8 @@ settles much faster than that slower one changes.
 
 - **Isostatic rebound:** cutting valleys removes mass, and the rebound can
   raise peaks even while the mean surface lowers (Molnar & England 1990).
-  We approximate this with the `rebound` factor; a crust-thickness update
-  would be the physical version.
+  Implemented as flexural isostasy on the erosion step (see the terrain
+  section above): the compensated part of the eroded load thins the crust.
 - **Where rain falls controls where crust deforms:** windward erosion sets the
   asymmetry and growth of a range (Willett 1999; Whipple & Meade 2004;
   Beaumont et al. 2001 for the Himalaya). Whipple (2009) reviews how strong
