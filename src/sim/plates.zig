@@ -82,6 +82,16 @@ pub const Config = struct {
     /// pulled by their subducting slabs, move 5–10 cm/yr, mostly continental
     /// ones 1–3 cm/yr (Forsyth & Uyeda 1975). 0 keeps the type-blind speeds.
     slab_pull: f32 = 1.0,
+    /// Share of the surface on oceanic plates, which start with no continent
+    /// (only rare microcontinents). Earth: ~0.35 (Pacific, Nazca, Cocos,
+    /// Philippine Sea, Juan de Fuca and smaller). 0: continents ignore plates.
+    oceanic_plates: f32 = 0.35,
+    /// How strongly a continental plate's continent gathers around its
+    /// centre: the continent noise is lowered by this at the plate's edge (0
+    /// at the continent's centre). The noise spans about ±0.5; at 0.2 and
+    /// above continents become round and smooth-coasted. (Oceanic plates are
+    /// lowered by a fixed 0.6, which clears them; see plates_common.wgsl.)
+    continent_focus: f32 = 0.1,
     /// Simulated time per iteration.
     myr_per_iteration: f32 = 0.5,
     /// Crust thickening where plates converge (see plates_move.wgsl): the
@@ -109,6 +119,11 @@ pub const PlateGpu = extern struct {
     /// rgb: display colour, a: buoyancy rank in [0, 1). Where two plates overlap
     /// on crust of the same type, the less buoyant one subducts.
     colour: [4]f32,
+    /// Where the plate's continent sits (see `placeContinents`). w > 0: a
+    /// continental plate; xyz is its continent's centre and w the falloff
+    /// scale (1 − similarity at the plate's edge). w < 0: an oceanic plate.
+    /// w = 0: no bias (continents from global noise alone).
+    continent: [4]f32 = @splat(0),
 };
 
 /// Must match `PlateParams` in plates_common.wgsl.
@@ -131,7 +146,10 @@ pub const Params = extern struct {
     grey_range: f32 = 6000,
     max_thickness: f32 = 70,
     grey_knee: f32 = 300,
-    _pad: [2]f32 = .{ 0, 0 },
+    /// km per radian of sqrt(2 (1 − similarity)): the sphere's radius, or
+    /// the torus' width / sqrt(4π). Converts similarity to distance.
+    km_per_radian: f32 = 6371,
+    continent_focus: f32 = 0.1,
 };
 
 comptime {
@@ -267,6 +285,73 @@ pub fn generatePlates(kind: Kind, cfg: Config) [max_plates]PlateGpu {
         };
     }
     return out;
+}
+
+/// Chooses the oceanic plates and places each continental plate's continent,
+/// from the plates' surface fractions `area`. The largest plate is oceanic
+/// (a Pacific); further plates, in a seeded random order, are added until
+/// oceanic plates cover `cfg.oceanic_plates` of the surface, keeping enough
+/// room on continental plates for `cfg.continental_fraction`. Each
+/// continent is centred off its plate's seed by 20–50% of the plate's
+/// radius, so its margin meets the plate's edge on one side (an active
+/// margin) and lies inside the plate on the other (a passive one).
+pub fn placeContinents(kind: Kind, cfg: Config, table: *[max_plates]PlateGpu, area: *const [max_plates]f64) void {
+    const count = @min(cfg.plate_count, max_plates);
+    for (table) |*p| p.continent = @splat(0);
+    if (cfg.oceanic_plates <= 0 or count < 2) return;
+    var prng = std.Random.DefaultPrng.init(cfg.seed ^ 0x0cea_17c5);
+    const r = prng.random();
+
+    var order: [max_plates]usize = undefined;
+    for (order[0..count], 0..) |*o, k| o.* = k;
+    r.shuffle(usize, order[0..count]);
+    var largest: usize = 0;
+    for (order[0..count], 0..) |k, i| {
+        if (area[k] > area[order[largest]]) largest = i;
+    }
+    std.mem.swap(usize, &order[0], &order[largest]);
+
+    var oceanic: [max_plates]bool = @splat(false);
+    var total: f64 = 0;
+    // Continental plates need room for the continents, which fill at most
+    // ~85% of them.
+    const room = @as(f64, cfg.continental_fraction) / 0.85;
+    for (order[0..count]) |k| {
+        if (total >= cfg.oceanic_plates) break;
+        if (1 - total - area[k] < room) continue;
+        oceanic[k] = true;
+        total += area[k];
+    }
+
+    for (table[0..count], 0..) |*p, k| {
+        if (oceanic[k]) {
+            p.continent = .{ 0, 0, 0, -1 };
+            continue;
+        }
+        const f = std.math.clamp(area[k], 1e-4, 0.5);
+        // The plate's radius in radians as if it were a disc (on the torus,
+        // in sphere-equivalent units), and 1 − similarity at that radius.
+        const radius = switch (kind) {
+            .sphere => std.math.acos(1 - 2 * f),
+            .torus => 2 * @sqrt(f),
+        };
+        const shift = radius * (0.2 + 0.3 * r.float(f64));
+        const seed_point: V3 = .{ p.centre[0], p.centre[1], p.centre[2] };
+        const cc: V3 = switch (kind) {
+            .sphere => blk: {
+                const v = randomSphere(r);
+                var t = v - seed_point * @as(V3, @splat(@reduce(.Add, v * seed_point)));
+                t /= @as(V3, @splat(@sqrt(@reduce(.Add, t * t))));
+                break :blk seed_point * @as(V3, @splat(@cos(shift))) + t * @as(V3, @splat(@sin(shift)));
+            },
+            .torus => blk: {
+                const heading = 2 * std.math.pi * r.float(f64);
+                const units = shift / flat.sphere_scale;
+                break :blk .{ @mod(seed_point[0] + @cos(heading) * units, 1), @mod(seed_point[1] + @sin(heading) * units, 1), 0 };
+            },
+        };
+        p.continent = .{ @floatCast(cc[0]), @floatCast(cc[1]), @floatCast(cc[2]), @floatCast(2 * f) };
+    }
 }
 
 /// Rescales each plate's speed (keeping its direction) towards a speed set by
@@ -446,7 +531,7 @@ pub const Plates = struct {
         self.hist_group = makeGroup(gpu, self.hist_pipeline, &.{ .{ .buffer = self.topology }, .none, .none, .{ .buffer = self.cur_crust }, .{ .buffer = self.hist } });
         self.cdf_group = makeGroup(gpu, self.cdf_pipeline, &.{ .{ .buffer = self.hist }, .{ .buffer = self.cdf } });
         self.count_group = makeGroup(gpu, self.count_pipeline, &.{ .{ .buffer = self.topology }, .none, .none, .{ .buffer = self.key_plate }, .{ .buffer = self.key_crust }, .{ .buffer = self.hist } });
-        self.continent_hist_group = makeGroup(gpu, self.continent_hist_pipeline, &.{ .{ .buffer = self.topology }, .{ .buffer = self.params_buffer }, .none, .{ .buffer = self.hist } });
+        self.continent_hist_group = makeGroup(gpu, self.continent_hist_pipeline, &.{ .{ .buffer = self.topology }, .{ .buffer = self.params_buffer }, .{ .buffer = self.plates_buffer }, .{ .buffer = self.hist }, .{ .buffer = self.key_plate } });
 
         self.fill_groups = .{
             makeGroup(gpu, self.fill_pipeline, &.{ .{ .buffer = self.topology }, .none, .none, .{ .buffer = self.cur_plate }, .{ .buffer = self.key_plate } }),
@@ -506,6 +591,11 @@ pub const Plates = struct {
             .warp_frequency = self.config.warp_frequency,
             .continent_level = 0,
             .km_per_unit = @floatCast(kmPerUnit(self.grid.kind, self.config)),
+            .km_per_radian = @floatCast(switch (self.grid.kind) {
+                .sphere => kmPerUnit(.sphere, self.config),
+                .torus => kmPerUnit(.torus, self.config) / flat.sphere_scale,
+            }),
+            .continent_focus = self.config.continent_focus,
             .collision = self.config.collision,
             .arc = self.config.arc,
             .relax = self.config.relax,
@@ -519,29 +609,27 @@ pub const Plates = struct {
         self.keyframes = 0;
         c.wgpuQueueWriteBuffer(gpu.queue, self.params_buffer, 0, &self.params, @sizeOf(Params));
         c.wgpuQueueWriteBuffer(gpu.queue, self.plates_buffer, 0, &self.plate_table, @sizeOf([max_plates]PlateGpu));
+
+        // Plate areas (the partition only: the continent threshold is not
+        // solved yet), then which plates are oceanic and where continents go.
+        var area: [max_plates]f64 = @splat(0);
+        if (self.initAndCount(gpu)) |counts| {
+            var total: f64 = 0;
+            for (0..self.config.plate_count) |k| total += @floatFromInt(counts[2 * k]);
+            for (0..self.config.plate_count) |k| area[k] = @as(f64, @floatFromInt(counts[2 * k])) / @max(total, 1);
+        }
+        placeContinents(self.grid.kind, self.config, &self.plate_table, &area);
+        c.wgpuQueueWriteBuffer(gpu.queue, self.plates_buffer, 0, &self.plate_table, @sizeOf([max_plates]PlateGpu));
         self.params.continent_level = self.solveContinentLevel(gpu);
         c.wgpuQueueWriteBuffer(gpu.queue, self.params_buffer, 0, &self.params, @sizeOf(Params));
 
         // The starting crust, then each plate's speed from how continental it is.
-        {
-            const encoder = c.wgpuDeviceCreateCommandEncoder(gpu.device, null);
-            defer c.wgpuCommandEncoderRelease(encoder);
-            c.wgpuCommandEncoderClearBuffer(encoder, self.hist, 0, hist_bins * 4);
-            const pass = c.wgpuCommandEncoderBeginComputePass(encoder, null);
-            gpu_mod.dispatchTiles(pass, self.init_pipeline, self.init_group, self.grid.n, self.grid.tileCount());
-            gpu_mod.dispatchTiles(pass, self.count_pipeline, self.count_group, self.grid.n, self.grid.tileCount());
-            c.wgpuComputePassEncoderEnd(pass);
-            c.wgpuComputePassEncoderRelease(pass);
-            submit(gpu, encoder);
-        }
         self.continental_share = @splat(0);
-        if (gpu.readBuffer(std.heap.page_allocator, self.hist)) |bytes| {
-            defer std.heap.page_allocator.free(bytes);
-            const counts = std.mem.bytesAsSlice(u32, bytes[0 .. 2 * max_plates * 4]);
+        if (self.initAndCount(gpu)) |counts| {
             for (0..self.config.plate_count) |k| {
                 if (counts[2 * k] > 0) self.continental_share[k] = @as(f32, @floatFromInt(counts[2 * k + 1])) / @as(f32, @floatFromInt(counts[2 * k]));
             }
-        } else |_| {}
+        }
         applyPlateTypeSpeeds(self.grid.kind, self.config, &self.plate_table, &self.continental_share);
 
         self.anchor_interval = anchorInterval(self.plates(), self.grid);
@@ -568,6 +656,25 @@ pub const Plates = struct {
         c.wgpuComputePassEncoderEnd(pass);
         c.wgpuComputePassEncoderRelease(pass);
         submit(gpu, encoder);
+    }
+
+    /// Writes the starting keyframe (plates_init.wgsl) and counts each plate's
+    /// texels and continental texels: [2k] and [2k + 1]. Null if the readback fails.
+    fn initAndCount(self: *Plates, gpu: *Gpu) ?[2 * max_plates]u32 {
+        const encoder = c.wgpuDeviceCreateCommandEncoder(gpu.device, null);
+        defer c.wgpuCommandEncoderRelease(encoder);
+        c.wgpuCommandEncoderClearBuffer(encoder, self.hist, 0, hist_bins * 4);
+        const pass = c.wgpuCommandEncoderBeginComputePass(encoder, null);
+        gpu_mod.dispatchTiles(pass, self.init_pipeline, self.init_group, self.grid.n, self.grid.tileCount());
+        gpu_mod.dispatchTiles(pass, self.count_pipeline, self.count_group, self.grid.n, self.grid.tileCount());
+        c.wgpuComputePassEncoderEnd(pass);
+        c.wgpuComputePassEncoderRelease(pass);
+        submit(gpu, encoder);
+        const bytes = gpu.readBuffer(std.heap.page_allocator, self.hist) catch return null;
+        defer std.heap.page_allocator.free(bytes);
+        var counts: [2 * max_plates]u32 = undefined;
+        @memcpy(std.mem.sliceAsBytes(&counts), bytes[0 .. 2 * max_plates * 4]);
+        return counts;
     }
 
     /// The continent-noise threshold that makes `continental_fraction` of the
@@ -744,6 +851,28 @@ pub fn continentLevel(counts: *const [hist_bins]u32, fraction: f32) f32 {
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
+
+test "continents are placed by plate" {
+    const cfg: Config = .{};
+    var table = generatePlates(.sphere, cfg);
+    var area: [max_plates]f64 = @splat(0);
+    for (0..cfg.plate_count) |k| area[k] = if (k == 3) 0.2 else 0.8 / @as(f64, @floatFromInt(cfg.plate_count - 1));
+    placeContinents(.sphere, cfg, &table, &area);
+    try std.testing.expect(table[3].continent[3] < 0); // the largest is oceanic
+    var oceanic: f64 = 0;
+    for (0..cfg.plate_count) |k| {
+        if (table[k].continent[3] < 0) oceanic += area[k] else {
+            try std.testing.expect(table[k].continent[3] > 0);
+            const cc: V3 = .{ table[k].continent[0], table[k].continent[1], table[k].continent[2] };
+            try std.testing.expectApproxEqAbs(@as(f64, 1), @sqrt(@reduce(.Add, cc * cc)), 1e-5);
+        }
+    }
+    try std.testing.expect(oceanic >= cfg.oceanic_plates);
+    try std.testing.expect(1 - oceanic >= cfg.continental_fraction);
+    // oceanic_plates 0: no bias anywhere.
+    placeContinents(.sphere, .{ .oceanic_plates = 0 }, &table, &area);
+    for (table) |p| try std.testing.expectEqual(@as(f32, 0), p.continent[3]);
+}
 
 test "plate speeds follow plate type" {
     const cfg: Config = .{};

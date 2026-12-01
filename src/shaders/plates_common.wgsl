@@ -21,8 +21,8 @@ struct PlateParams {
     grey_range: f32,      // height layer: metres mapped to full white
     max_thickness: f32,   // km; crust thicker than this spreads out instead
     grey_knee: f32,       // stretched grey scale: metres of near-linear range
-    _pad1: f32,
-    _pad2: f32,
+    km_per_radian: f32,   // km per radian of sqrt(2 (1 − topo_similarity)): radius, or torus width / sqrt(4π)
+    continent_focus: f32, // continent noise bias at a continental plate's edge
 }
 
 // Crust attributes, per texel: x continental (0/1), y age (Myr),
@@ -44,6 +44,7 @@ struct Plate {
     motion: vec4f, // rigid motion (see topo_rigid_velocity); w: speed in world units/Myr
     centre: vec4f, // xyz: Voronoi seed, w: additive weight (larger = bigger plate)
     colour: vec4f, // rgb: display colour, a: buoyancy rank (higher stays on top)
+    continent: vec4f, // w > 0: xyz continent centre, w falloff scale; w < 0: oceanic plate; 0: no bias
 }
 
 @group(0) @binding(1) var<uniform> params: PlateParams;
@@ -98,6 +99,24 @@ fn nearest_index(tc: TileCoord) -> u32 {
 // histogram of this noise, plates_continent_hist.wgsl).
 fn continent_noise(p: vec3f) -> f32 {
     return topo_fbm(p, 1.8, params.seed ^ 0xc0ffee11u);
+}
+
+// Continent noise on plate k, biased by where the plate's continent sits
+// (Plates.placeContinents): falling from 0 at the continent's centre to
+// −continent_focus at the plate's edge, and −oceanic_plate_bias on oceanic
+// plates, which leaves them only rare microcontinents. The threshold is solved
+// over this value.
+const oceanic_plate_bias = 0.6;
+
+fn continent_value(p: vec3f, k: u32) -> f32 {
+    let c = plates[k].continent;
+    var bias = 0.0;
+    if (c.w > 0.0) {
+        bias = -params.continent_focus * (1.0 - topo_similarity(p, c.xyz)) / c.w;
+    } else if (c.w < 0.0) {
+        bias = -oceanic_plate_bias;
+    }
+    return continent_noise(p) + bias;
 }
 
 // Histogram bin of continent noise over [−1, 1] (hist_bins bins).

@@ -1,6 +1,6 @@
 # Plan: tectonics changes (before erosion)
 
-Status: T0–T2 done (results under each); T3 next. All processes in
+Status: T0–T2 and T5a done (results under each); T3 next. All processes in
 this plan and the erosion plan are implemented before any parameter tuning
 (see "Tuning, last"). Follows [terrain-progress.md](terrain-progress.md),
 which records the current numbers and why they fall short.
@@ -216,6 +216,43 @@ including at least one Pacific-sized one.
 approaches Earth's ~3 km²/yr, the starting ocean is recycled within the run
 (sea-floor age median towards ~60 Myr, ocean mean shallower), and continents
 collide less often (continental area kept rises further).
+
+**Done** (`oceanic_plates` 0.35, `continent_focus` 0.1; `oceanic_plates=0`
+restores global noise). A first GPU pass measures plate areas; the largest
+plate and then random others become oceanic until they cover 35% of the
+surface. The continent noise is lowered by a fixed 0.6 on oceanic plates and,
+on continental plates, by up to `continent_focus` towards the plate's edge
+from a continent centre offset 20–50% of the plate's radius from its seed.
+The threshold is then solved for 40% continental crust as before.
+
+Two things the first version got wrong:
+- **The margin taper was in noise units**, and the bias steepens the
+  value near coasts ~4×, so shelves became 4× narrower. The taper is now
+  150 km, from the value's local gradient (an estimated distance to the
+  coast).
+- **One bias strength cannot do both jobs.** Clearing oceanic plates needs
+  ≥ 0.2, but at 0.2 and above continents on continental plates become
+  round and smooth-coasted (coastline per continental area 4.7% → 1.9%;
+  continental crust below sea level at the start 16% → 5%). Oceanic plates
+  now get a fixed 0.6; continental plates a mild 0.1.
+
+| Run | Sea-floor age p50 (Myr) | Continental % / volume kept % | Land % | Shelf % | Land p90 (m) | Inland relief p50 (m) | Hypsometry distance (m) |
+|---|---|---|---|---|---|---|---|
+| Seed 1 | 135 → 86 | 32.5 / 85 → 35.5 / 91 | 25.5 → 32.4 | 3.2 → 1.9 | 1408 → 1012 | 144 → 97 | 973 → 757 |
+| Seed 2 | 123 → 69 | 33.2 / 89 → 34.1 / 90 | 27.9 → 31.2 | 2.4 → 1.6 | 1504 → 1220 | 171 → 94 | 843 → 740 |
+| Seed 3 | 86 → 67 | 34.4 / 91 → 35.4 / 94 | 29.1 → 32.7 | 2.6 → 1.5 | 1001 → 1223 | 139 → 106 | 789 → 602 |
+| Torus | 62 → 43 | 29.8 / 83 → 31.3 / 85 | 24.8 → 29.2 | 2.3 → 1.3 | 3930 → 1563 | 236 → 180 | 907 → 714 |
+
+What remains:
+- **Too much land, too few shelves.** Merged continents have less coast,
+  and only ~8% of continental crust starts below sea level (Earth ~27%:
+  shelves, submerged plateaus, flooded interiors). Shelves are mostly built
+  by sediment (E2); thinned rifted margins and submerged plateaus come with T5.
+- **Smooth interiors.** Large continents are uniform noise inside: inland
+  relief fell to ~100 m. T5 is the fix.
+- **The ocean is still ~1 km too deep** although its age is now Earth-like.
+  GDH1 is the depth of sediment-free basement; Earth's ocean floor carries up
+  to ~1 km of sediment, plus shelves and slopes. Sediment is E2.
 
 ### T5. Inherited continental structure
 
