@@ -78,6 +78,10 @@ pub const Config = struct {
     /// Plate speeds are drawn from [0.15, 1.0] deg/Myr at Earth's radius
     /// (1.7 to 11 cm/yr), times this.
     speed_scale: f32 = 1.0,
+    /// How much plate speed follows plate type (0..1): mostly oceanic plates,
+    /// pulled by their subducting slabs, move 5–10 cm/yr, mostly continental
+    /// ones 1–3 cm/yr (Forsyth & Uyeda 1975). 0 keeps the type-blind speeds.
+    slab_pull: f32 = 1.0,
     /// Simulated time per iteration.
     myr_per_iteration: f32 = 0.5,
     /// Crust thickening where plates converge (see plates_move.wgsl): the
@@ -265,6 +269,31 @@ pub fn generatePlates(kind: Kind, cfg: Config) [max_plates]PlateGpu {
     return out;
 }
 
+/// Rescales each plate's speed (keeping its direction) towards a speed set by
+/// its continental share: 5–10 cm/yr for an oceanic plate, 1–3 cm/yr for a
+/// continental one, by `cfg.slab_pull` (0 keeps the generated speed). The
+/// change is sharp, as on Earth, where plates with any large continent
+/// (Eurasia, the Americas, Africa: 30–60% continental) move 1–3 cm/yr and
+/// only nearly all-oceanic ones are fast (Forsyth & Uyeda 1975): a smoothstep
+/// from 10% to 35% continental. Where a plate falls in its range comes from where its
+/// generated speed fell in [0.15, 1.0] deg/Myr, so the PRNG sequence and
+/// everything else generated stay the same.
+pub fn applyPlateTypeSpeeds(kind: Kind, cfg: Config, table: *[max_plates]PlateGpu, share: *const [max_plates]f32) void {
+    const unit_km = kmPerUnit(kind, cfg);
+    const scale = cfg.speed_scale * km_per_degree; // km/Myr per deg/Myr
+    for (table[0..@min(cfg.plate_count, max_plates)], share[0..@min(cfg.plate_count, max_plates)]) |*plate, s| {
+        const old = @as(f64, plate.motion[3]) * unit_km; // km/Myr
+        if (old <= 0) continue;
+        const u = std.math.clamp((old / scale - 0.15) / 0.85, 0, 1);
+        const x = std.math.clamp((@as(f64, s) - 0.1) / 0.25, 0, 1);
+        const cm_per_yr = std.math.lerp(5 + 5 * u, 1 + 2 * u, x * x * (3 - 2 * x));
+        const typed = cm_per_yr * 10 * cfg.speed_scale; // 1 cm/yr = 10 km/Myr
+        const new = std.math.lerp(old, typed, @as(f64, std.math.clamp(cfg.slab_pull, 0, 1)));
+        const f: f32 = @floatCast(new / old);
+        for (&plate.motion) |*m| m.* *= f;
+    }
+}
+
 /// Keyframe interval in Myr: the time for the slowest moving plate to move
 /// `anchor_texels` on `grid`.
 pub fn anchorInterval(plates: []const PlateGpu, grid: Grid) f64 {
@@ -314,6 +343,11 @@ pub const Plates = struct {
     cdf_pipeline: c.WGPUComputePipeline,
     continent_hist_pipeline: c.WGPUComputePipeline,
     continent_hist_group: c.WGPUBindGroup,
+    /// Per-plate texel and continental-texel counts (into `hist`).
+    count_pipeline: c.WGPUComputePipeline,
+    count_group: c.WGPUBindGroup,
+    /// Each plate's continental fraction at generation (for display and tests).
+    continental_share: [max_plates]f32 = @splat(0),
     hist_group: c.WGPUBindGroup,
     cdf_group: c.WGPUBindGroup,
 
@@ -377,6 +411,8 @@ pub const Plates = struct {
             .cdf_group = undefined,
             .continent_hist_pipeline = gpu.computePipeline("continent histogram", shader(grid.kind, "plates_continent_hist.wgsl")),
             .continent_hist_group = undefined,
+            .count_pipeline = gpu.computePipeline("plates count", shader(grid.kind, "plates_count.wgsl")),
+            .count_group = undefined,
             .init_pipeline = gpu.computePipeline("plates init", shader(grid.kind, "plates_init.wgsl")),
             .move_pipeline = gpu.computePipeline("plates move", shader(grid.kind, "plates_move.wgsl")),
             .boundary_pipeline = gpu.computePipeline("plates boundary", shader(grid.kind, "plates_boundary.wgsl")),
@@ -409,6 +445,7 @@ pub const Plates = struct {
         }));
         self.hist_group = makeGroup(gpu, self.hist_pipeline, &.{ .{ .buffer = self.topology }, .none, .none, .{ .buffer = self.cur_crust }, .{ .buffer = self.hist } });
         self.cdf_group = makeGroup(gpu, self.cdf_pipeline, &.{ .{ .buffer = self.hist }, .{ .buffer = self.cdf } });
+        self.count_group = makeGroup(gpu, self.count_pipeline, &.{ .{ .buffer = self.topology }, .none, .none, .{ .buffer = self.key_plate }, .{ .buffer = self.key_crust }, .{ .buffer = self.hist } });
         self.continent_hist_group = makeGroup(gpu, self.continent_hist_pipeline, &.{ .{ .buffer = self.topology }, .{ .buffer = self.params_buffer }, .none, .{ .buffer = self.hist } });
 
         self.fill_groups = .{
@@ -433,8 +470,8 @@ pub const Plates = struct {
 
     pub fn deinit(self: *Plates) void {
         for ([_]c.WGPUBindGroup{ self.presence_group, self.reach_group, self.relax_groups[0], self.relax_groups[1] }) |g| c.wgpuBindGroupRelease(g);
-        for ([_]c.WGPUComputePipeline{ self.presence_pipeline, self.reach_pipeline, self.relax_pipeline, self.hist_pipeline, self.cdf_pipeline, self.continent_hist_pipeline }) |p| c.wgpuComputePipelineRelease(p);
-        for ([_]c.WGPUBindGroup{ self.hist_group, self.cdf_group, self.continent_hist_group }) |g| c.wgpuBindGroupRelease(g);
+        for ([_]c.WGPUComputePipeline{ self.presence_pipeline, self.reach_pipeline, self.relax_pipeline, self.hist_pipeline, self.cdf_pipeline, self.continent_hist_pipeline, self.count_pipeline }) |p| c.wgpuComputePipelineRelease(p);
+        for ([_]c.WGPUBindGroup{ self.hist_group, self.cdf_group, self.continent_hist_group, self.count_group }) |g| c.wgpuBindGroupRelease(g);
         for ([_]c.WGPUBuffer{ self.hist, self.cdf }) |b| c.wgpuBufferRelease(b);
         for ([_]c.WGPUBuffer{ self.presence, self.reach }) |b| c.wgpuBufferRelease(b);
         for ([_]c.WGPUBindGroup{ self.init_group, self.move_group, self.boundary_group, self.display_group, self.fill_groups[0], self.fill_groups[1] }) |g| c.wgpuBindGroupRelease(g);
@@ -480,6 +517,33 @@ pub const Plates = struct {
         self.iteration = 0;
         self.t_anchor = 0;
         self.keyframes = 0;
+        c.wgpuQueueWriteBuffer(gpu.queue, self.params_buffer, 0, &self.params, @sizeOf(Params));
+        c.wgpuQueueWriteBuffer(gpu.queue, self.plates_buffer, 0, &self.plate_table, @sizeOf([max_plates]PlateGpu));
+        self.params.continent_level = self.solveContinentLevel(gpu);
+        c.wgpuQueueWriteBuffer(gpu.queue, self.params_buffer, 0, &self.params, @sizeOf(Params));
+
+        // The starting crust, then each plate's speed from how continental it is.
+        {
+            const encoder = c.wgpuDeviceCreateCommandEncoder(gpu.device, null);
+            defer c.wgpuCommandEncoderRelease(encoder);
+            c.wgpuCommandEncoderClearBuffer(encoder, self.hist, 0, hist_bins * 4);
+            const pass = c.wgpuCommandEncoderBeginComputePass(encoder, null);
+            gpu_mod.dispatchTiles(pass, self.init_pipeline, self.init_group, self.grid.n, self.grid.tileCount());
+            gpu_mod.dispatchTiles(pass, self.count_pipeline, self.count_group, self.grid.n, self.grid.tileCount());
+            c.wgpuComputePassEncoderEnd(pass);
+            c.wgpuComputePassEncoderRelease(pass);
+            submit(gpu, encoder);
+        }
+        self.continental_share = @splat(0);
+        if (gpu.readBuffer(std.heap.page_allocator, self.hist)) |bytes| {
+            defer std.heap.page_allocator.free(bytes);
+            const counts = std.mem.bytesAsSlice(u32, bytes[0 .. 2 * max_plates * 4]);
+            for (0..self.config.plate_count) |k| {
+                if (counts[2 * k] > 0) self.continental_share[k] = @as(f32, @floatFromInt(counts[2 * k + 1])) / @as(f32, @floatFromInt(counts[2 * k]));
+            }
+        } else |_| {}
+        applyPlateTypeSpeeds(self.grid.kind, self.config, &self.plate_table, &self.continental_share);
+
         self.anchor_interval = anchorInterval(self.plates(), self.grid);
         {
             // Furthest any plate moves before the keyframe is renewed (the last
@@ -492,18 +556,17 @@ pub const Plates = struct {
         }
         c.wgpuQueueWriteBuffer(gpu.queue, self.params_buffer, 0, &self.params, @sizeOf(Params));
         c.wgpuQueueWriteBuffer(gpu.queue, self.plates_buffer, 0, &self.plate_table, @sizeOf([max_plates]PlateGpu));
-        self.params.continent_level = self.solveContinentLevel(gpu);
-        c.wgpuQueueWriteBuffer(gpu.queue, self.params_buffer, 0, &self.params, @sizeOf(Params));
 
         const encoder = c.wgpuDeviceCreateCommandEncoder(gpu.device, null);
         defer c.wgpuCommandEncoderRelease(encoder);
+        // The reach masks first: move skips plates they leave out, and the
+        // masks left from a previous run would punch holes in the new world.
+        self.recordCull(encoder);
         const pass = c.wgpuCommandEncoderBeginComputePass(encoder, null);
-        gpu_mod.dispatchTiles(pass, self.init_pipeline, self.init_group, self.grid.n, self.grid.tileCount());
         gpu_mod.dispatchTiles(pass, self.move_pipeline, self.move_group, self.grid.n, self.grid.tileCount());
         gpu_mod.dispatchTiles(pass, self.boundary_pipeline, self.boundary_group, self.grid.n, self.grid.tileCount());
         c.wgpuComputePassEncoderEnd(pass);
         c.wgpuComputePassEncoderRelease(pass);
-        self.recordCull(encoder);
         submit(gpu, encoder);
     }
 
@@ -681,6 +744,30 @@ pub fn continentLevel(counts: *const [hist_bins]u32, fraction: f32) f32 {
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
+
+test "plate speeds follow plate type" {
+    const cfg: Config = .{};
+    var table = generatePlates(.sphere, cfg);
+    const before = table;
+    var share: [max_plates]f32 = @splat(0);
+    share[0] = 1; // fully continental
+    share[1] = 0; // fully oceanic
+    applyPlateTypeSpeeds(.sphere, cfg, &table, &share);
+    const cm = struct {
+        fn of(p: PlateGpu) f64 {
+            return @as(f64, p.motion[3]) * kmPerUnit(.sphere, Config{}) / 10;
+        }
+    }.of;
+    try std.testing.expect(cm(table[0]) >= 1 - 1e-3 and cm(table[0]) <= 3 + 1e-3);
+    try std.testing.expect(cm(table[1]) >= 5 - 1e-3 and cm(table[1]) <= 10 + 1e-3);
+    // Direction is kept.
+    const ratio = table[1].motion[0] / before[1].motion[0];
+    try std.testing.expectApproxEqRel(ratio, table[1].motion[3] / before[1].motion[3], 1e-5);
+    // slab_pull 0 changes nothing.
+    var same = before;
+    applyPlateTypeSpeeds(.sphere, .{ .slab_pull = 0 }, &same, &share);
+    try std.testing.expectEqualSlices(f32, &before[0].motion, &same[0].motion);
+}
 
 test "continent level splits the histogram at the fraction" {
     const counts: [hist_bins]u32 = @splat(10); // uniform over [−1, 1]

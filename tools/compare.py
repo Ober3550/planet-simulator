@@ -15,6 +15,10 @@ tools/.cache/), and prints the measures side by side:
     heights
   - land slope percentiles at texel scale (m/km) and their distance; slope
     depends on resolution, so Earth is block-averaged to about our texel size
+  - inland local relief: max − min over 5 × 5 texels (~140 km at 28 km
+    texels) where the whole window is above sea level
+  - crust (ours, with Earth reference values): continental area now and at
+    the start (FILE.start.crust), continental volume kept, sea-floor age
   - ours only: lakes and rivers
 
 It also writes FILE_compare/side_by_side.png (both maps in the stretched grey
@@ -86,7 +90,13 @@ def load_dump(path):
     height = field(".height", np.float32)
     water = field(".water", np.float32) if os.path.exists(path + ".water") else None
     flow = field(".flow", np.uint32) / 64.0 if os.path.exists(path + ".flow") else None
-    return meta, height, water, flow
+    crust = None
+    if os.path.exists(path + ".crust"):
+        crust = np.fromfile(path + ".crust", dtype=np.float32).reshape(tiles, pitch, pitch, 4)[:, halo : halo + n, halo : halo + n]
+    start = None
+    if os.path.exists(path + ".start.crust"):
+        start = np.fromfile(path + ".start.crust", dtype=np.float32).reshape(tiles, pitch, pitch, 4)[:, halo : halo + n, halo : halo + n]
+    return meta, height, water, flow, crust, start
 
 
 def tile_mosaic(meta, a):
@@ -118,7 +128,22 @@ def distance(a, wa, b, wb):
     return float(np.mean(np.abs(quantiles(a, wa, QGRID) - quantiles(b, wb, QGRID))))
 
 
-def summary(h, w, slope, slope_w):
+def local_relief(stack, r=2, wrap=False):
+    """Max − min over (2r+1)² windows of each 2-D slice of `stack`, and the
+    window minimum. Edges are clamped (or wrapped)."""
+    t, ny, nx = stack.shape
+    pad = np.pad(stack, ((0, 0), (r, r), (r, r)), mode="wrap" if wrap else "edge")
+    hi = np.full(stack.shape, -np.inf, dtype=np.float32)
+    lo = np.full(stack.shape, np.inf, dtype=np.float32)
+    for dy in range(2 * r + 1):
+        for dx in range(2 * r + 1):
+            win = pad[:, dy : dy + ny, dx : dx + nx]
+            hi = np.maximum(hi, win)
+            lo = np.minimum(lo, win)
+    return hi - lo, lo
+
+
+def summary(h, w, slope, slope_w, relief, relief_w):
     land = h > 0
     tot = w.sum()
     s = {
@@ -133,6 +158,8 @@ def summary(h, w, slope, slope_w):
         s[f"land p{p} m"] = float(v)
     for p, v in zip((50, 90, 99), quantiles(slope, slope_w, np.array([0.5, 0.9, 0.99]))):
         s[f"land slope p{p} m/km"] = float(v)
+    for p, v in zip((10, 50, 90), quantiles(relief, relief_w, np.array([0.1, 0.5, 0.9]))):
+        s[f"inland relief p{p} m"] = float(v)
     return s
 
 
@@ -150,7 +177,9 @@ def earth_measures(z, lat, texel_km):
     slope = np.hypot(gx, gy) * 1000
     ok = (zc > 0) & (np.abs(latc) < 80)
     ok[0], ok[-1] = False, False
-    return zc, w, slope[ok], w[ok], k * 0.25 * EARTH_DEG_KM
+    rel, lo = local_relief(zc[None], wrap=False)
+    inland = (lo[0] > 0) & (np.abs(latc) < 80)
+    return zc, w, slope[ok], w[ok], rel[0][inland], w[inland], k * 0.25 * EARTH_DEG_KM
 
 
 def our_measures(meta, h):
@@ -164,7 +193,42 @@ def our_measures(meta, h):
         gy = (h[:, 2:, 1:-1] - h[:, :-2, 1:-1]) / (2 * d)
         gx = (h[:, 1:-1, 2:] - h[:, 1:-1, :-2]) / (2 * d)
         slope, land = np.hypot(gx, gy) * 1000, h[:, 1:-1, 1:-1] > 0
-    return slope[land], np.ones(int(land.sum()))
+    if meta["kind"] == "torus":
+        rel, lo = local_relief(tile_mosaic(meta, h)[None], wrap=True)
+    else:  # within tiles: windows at tile edges are clamped
+        rel, lo = local_relief(h)
+    inland = lo > 0
+    return slope[land], np.ones(int(land.sum())), rel[inland], np.ones(int(inland.sum()))
+
+
+def crust_measures(crust, start):
+    """Continental area and volume (now, at the start) and sea-floor age."""
+    cont = crust[..., 0] > 0.5
+    ocean_age = crust[..., 1][~cont]
+    m = {
+        "continental % now": 100 * cont.mean(),
+        "sea-floor age mean Myr": float(ocean_age.mean()),
+        "sea-floor age p50 Myr": float(np.percentile(ocean_age, 50)),
+        "sea-floor age p90 Myr": float(np.percentile(ocean_age, 90)),
+        "continental crust mean km": float(crust[..., 2][cont].mean()),
+    }
+    if start is not None:
+        scont = start[..., 0] > 0.5
+        m["continental % at start"] = 100 * scont.mean()
+        m["continental volume kept %"] = 100 * float((crust[..., 2] * cont).sum() / (start[..., 2] * scont).sum())
+    return m
+
+
+# Earth reference values for the crust measures (not measured from data).
+CRUST_EARTH = {
+    "continental % now": "~40 (incl. shelves)",
+    "continental % at start": "",
+    "continental volume kept %": "~100 (slow growth)",
+    "sea-floor age mean Myr": "~60–65 (Müller 2008)",
+    "sea-floor age p50 Myr": "",
+    "sea-floor age p90 Myr": "",
+    "continental crust mean km": "~35–40",
+}
 
 
 # ── Images ───────────────────────────────────────────────────────────────────
@@ -236,14 +300,14 @@ def main():
     ap.add_argument("--out", help="output directory (default FILE_compare)")
     args = ap.parse_args()
 
-    meta, h, water, flow = load_dump(args.dump)
+    meta, h, water, flow, crust, start = load_dump(args.dump)
     z, lat = load_earth()
-    ez, ew, eslope, eslope_w, earth_km = earth_measures(z, lat, meta["texel_km"])
-    oslope, oslope_w = our_measures(meta, h)
+    ez, ew, eslope, eslope_w, erel, erel_w, earth_km = earth_measures(z, lat, meta["texel_km"])
+    oslope, oslope_w, orel, orel_w = our_measures(meta, h)
     ow = np.ones_like(h)
 
-    earth = summary(ez, ew, eslope, eslope_w)
-    ours = summary(h, ow, oslope, oslope_w)
+    earth = summary(ez, ew, eslope, eslope_w, erel, erel_w)
+    ours = summary(h, ow, oslope, oslope_w, orel, orel_w)
     hyps = distance(h.ravel(), ow.ravel(), ez.ravel(), ew.ravel())
     land_hyps = distance(h[h > 0], ow[h > 0], ez[ez > 0], ew[ez > 0])
     slope_d = distance(oslope, oslope_w, eslope, eslope_w)
@@ -260,9 +324,21 @@ def main():
     print(f"land hypsometry distance: {land_hyps:7.0f} m")
     print(f"land slope distance:      {slope_d:7.2f} m/km")
 
+    measures = {"meta": meta, "earth": earth, "ours": ours,
+                "hypsometry distance m": hyps, "land hypsometry distance m": land_hyps, "land slope distance m/km": slope_d}
+    if crust is not None:
+        cm = crust_measures(crust, start)
+        measures["crust"] = cm
+        print()
+        print(f"| {'crust (ours)':<26} | {'ours':>8} | Earth reference |")
+        print(f"|{'-' * 28}|{'-' * 9}:|-----------------|")
+        for key, v in cm.items():
+            print(f"| {key:<26} | {v:>8.1f} | {CRUST_EARTH.get(key, '')} |")
+
     land = h > 0
     if water is not None and flow is not None and land.any():
         lakes = ((water - h) >= 5) & (water < 1e8) & land
+        measures["lakes % of land"] = float(100 * lakes.sum() / land.sum())
         print()
         print("ours only (Earth: lakes cover ~2–4% of non-glaciated land)")
         print(f"  lakes: {100 * lakes.sum() / land.sum():.1f}% of land;"
@@ -278,8 +354,10 @@ def main():
     write_png(os.path.join(out, "side_by_side.png"), np.concatenate([e_img, gap, o_img], axis=1))
     write_hypsometry_svg(os.path.join(out, "hypsometry.svg"),
                          [("Earth", "#2b6cb0", ez, ew), ("ours", "#c05621", h, ow)])
+    with open(os.path.join(out, "measures.json"), "w") as f:
+        json.dump(measures, f, indent=1, default=float)
     print()
-    print(f"wrote {out}/side_by_side.png and {out}/hypsometry.svg")
+    print(f"wrote {out}/side_by_side.png, hypsometry.svg and measures.json")
 
 
 if __name__ == "__main__":

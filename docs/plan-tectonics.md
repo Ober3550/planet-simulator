@@ -1,6 +1,8 @@
 # Plan: tectonics changes (before erosion)
 
-Status: planned, not started. Follows [terrain-progress.md](terrain-progress.md),
+Status: T0 and T1 done (results under each); T2 next. All processes in
+this plan and the erosion plan are implemented before any parameter tuning
+(see "Tuning, last"). Follows [terrain-progress.md](terrain-progress.md),
 which records the current numbers and why they fall short.
 
 Tectonics comes first because erosion only reshapes the relief tectonics
@@ -15,22 +17,25 @@ Default sphere (10 × 256², seed 1), 100 Myr (200 iterations), erosion
 coupled, measured with `tools/compare.py`. Items marked *new measure* need to
 be added to the tool first (change T0).
 
-| Measure | Earth | Now | Target after this plan |
-|---|---:|---:|---:|
-| Continental crust, % of surface (start 40%) | ~40 | 26 | ≥ 35 |
-| Continental crust volume kept over 100 Myr *(new measure)* | ~100% | ~71% | ≥ 95% |
-| Land % | 29.0 | 21.3 | 25–32 |
-| Shelf % (0 to −200 m) | 5.3 | 2.6 | ≥ 3.5 (≥ 5 needs sediment) |
-| Ocean mean (m) | −3685 | −4736 | −4300 to −3900 |
-| Sea-floor age, median (Myr) *(new measure)* | ~55 | ~95 | 45–70 |
-| Land p99 (m) | 4648 | 6022 | 4500–5500 |
-| Inland local relief p50, before erosion (m) *(new measure)* | 465 (eroded) | 100 | ≥ 200 |
-| Hypsometry distance, whole surface (m) | 0 | 1218 | ≤ 700 |
-| Hypsometry distance, land (m) | 0 | 228 | ≤ 200 |
+| Measure | Earth | Before T1 | After T1 | Target after this plan |
+|---|---:|---:|---:|---:|
+| Continental crust, % of surface (start 40%) | ~40 | 26.4 | 32.5 | ≥ 35 |
+| Continental crust volume kept over 100 Myr | ~100% | 70.7% | 85.3% | ≥ 95% |
+| Land % | 29.0 | 21.3 | 25.4 | 25–32 |
+| Shelf % (0 to −200 m) | 5.3 | 2.6 | 3.2 | ≥ 3.5 (≥ 5 needs sediment) |
+| Ocean mean (m) | −3685 | −4736 | −4727 | −4300 to −3900 |
+| Sea-floor age, median (Myr) | ~55 | 88 | 137 | 45–70 |
+| Land p90 (m) | 2118 | 1992 | 1362 | 1500–2500 |
+| Land p99 (m) | 4648 | 6021 | 5718 | 4500–5500 |
+| Inland local relief p50 (m) | 333 | 131 | 143 | ≥ 200 before erosion |
+| Hypsometry distance, whole surface (m) | 0 | 1218 | 992 | ≤ 700 |
+| Hypsometry distance, land (m) | 0 | 228 | 213 | ≤ 200 |
 
-Earth's sea-floor age median is from Müller et al. (2008). Its local relief
-includes erosion, so the tectonic target for relief before erosion is about
-half of it. Both topologies are checked; the torus targets are the same.
+Earth's sea-floor age median is from Müller et al. (2008). Inland local
+relief is max − min over 5 × 5 texels (~140 km) where the whole window is
+above sea level, between 80° S and 80° N for Earth. (An earlier ad hoc version
+of this measure gave Earth 465 m; 333 m is the tool's definition.) Earth's
+value includes erosion, so the tectonic target before erosion is lower. Both topologies are checked; the torus targets are the same.
 
 ## Changes, in order
 
@@ -47,6 +52,23 @@ Add the measures marked *new* to `tools/compare.py`:
 
 **Expected:** no simulation change. Every later step is judged on this table.
 
+**Done.** `compare.py` reports inland relief for both worlds, and a crust
+table: continental area at the start and now, volume kept, mean continental
+thickness and sea-floor age. It also writes `measures.json`. The erosion
+bench writes FILE.start.crust. `--set NAME=VALUE` sets any numeric plate
+setting from the command line, for experiments without rebuilding.
+
+Measuring the start state exposed a bug: `regenerate` moved the plates
+before rebuilding the per-block reach masks, so after a previous run the
+starting world had holes (9% fresh sea floor in one case), and the terrain
+was built from it. The masks are now rebuilt first.
+
+The budget also showed where continental crust goes. Area is lost where
+continental crust converges with continental crust (it becomes thickness),
+and the 70 km cap then discards the volume: with the cap lifted, 94% of the
+volume is kept but stacks reach 2000 km, because one keyframe band of
+thickening is more than relaxation can spread. That is T3's problem.
+
 ### T1. Plate speed by plate type
 
 At generation, measure each plate's continental fraction (a GPU count per
@@ -61,6 +83,38 @@ plates are what subduct.
 
 **Risk:** continents become too static, with fewer mountain belts. Check that
 land p90 stays above ~1500 m.
+
+**Done** (`slab_pull`, default 1; 0 restores the old speeds). A per-plate GPU
+count of continental texels at generation sets each plate's speed. The
+generated speed's place in its range is kept, so nothing else in the seed
+changes. A linear mapping barely helped: continents are not aligned with
+plates, so most plates are 30–55% continental and still moved 4–6 cm/yr.
+As on Earth, the change is now sharp (a smoothstep from 10% to 35%
+continental).
+
+| Seed | Continental % (off → T1) | Volume kept % | Land % | Land p90 (m) | Sea-floor age p50 (Myr) | Hypsometry distance (m) |
+|---|---|---|---|---|---|---|
+| 1 | 26.4 → 32.5 | 70.7 → 85.3 | 21.3 → 25.4 | 1992 → 1362 | 88 → 137 | 1218 → 992 |
+| 2 | 26.9 → 33.2 | 78.0 → 89.3 | 23.8 → 27.7 | 4698 → 1505 | 49 → 127 | 938 → 856 |
+| 3 | 25.1 → 34.4 | 75.2 → 90.3 | 21.8 → 29.0 | 5420 → 1006 | 50 → 124 | 1067 → 816 |
+| 1, torus | 21.6 → 29.8 | 65.5 → 83.1 | 18.7 → 24.7 | 4921 → 3930 | 66 → 81 | 1305 → 957 |
+
+The continental budget and the hypsometry improve on every seed. Two side
+effects:
+- **The risk happened.** Land p90 swings widely between seeds; it was often
+  far above Earth's and now falls to 1.0–1.5 km on the sphere. Fewer
+  collisions build fewer belts, and the belts that form are capped (T3)
+  and not sustained (T4).
+- **Mountains narrowed partly for a numerical reason.** Keyframes come
+  when the slowest plate has moved a few texels; T1 slowed the slowest
+  plates, so keyframes halved (16 → 8 per 100 Myr). Relaxation runs a fixed
+  number of passes per keyframe, so belts now get half the spreading per
+  Myr, stay narrow and hit the cap. Fixed in T3 by making relaxation a rate
+  per Myr.
+- **Sea floor got older.** Slow continents mean less spreading overall,
+  and the oldest sea floor is not consumed first. The ocean mean depth
+  barely moves, because GDH1 levels off past ~100 Myr. This makes T2
+  more important.
 
 ### T2. Sea floor subducts by age
 
@@ -92,6 +146,9 @@ The highest 1% of land falls to 4.5–5.5 km. Belts widen into plateaus with
 gentler fronts, which also cuts the steepest land slopes (p99 now 153 m/km,
 Earth 44).
 
+Relaxation becomes a rate per Myr: passes scale with the keyframe interval,
+so belt width no longer depends on how fast the slowest plate moves (see T1).
+
 **Risk:** fast relaxation needs more passes, or a stable implicit step.
 Watch the cost per keyframe.
 
@@ -109,6 +166,17 @@ continents for the whole run. Area loss falls further. Plate count drops
 over time, so it must be paired with rifting: split a large plate along its
 thinnest continental crust when it exceeds a size limit, which gives the
 supercontinent cycle.
+
+**Plate driving forces.** Once motion can change at keyframes, T1's proxy
+(speed from continental share, fixed at generation) becomes the physical
+version. On Earth, plate speed does not follow mass or area (Forsyth & Uyeda
+1975: the large Pacific plate is fast and Eurasia slow; small Cocos is fast and
+Caribbean slow). It follows slab pull: the share of the plate's edge where
+its own oceanic lithosphere subducts, stronger for older, denser slabs,
+minus basal drag from continental keels. At each keyframe, measure each
+plate's subducting trench length (weighted by slab age) and continental
+area, and ease its speed towards the speed they imply. Ridge push is a
+smaller, second term.
 
 **Risk:** this is the largest change. Plate motion stops being fixed per
 plate, so the keyframe/rotation scheme must handle a plate whose rotation
@@ -149,6 +217,21 @@ modest and let T3 and erosion reshape them.
 
 **Expected:** the equalised grey scale shows no keyframe banding and smooth
 coasts. The numbers barely move; this is a qualitative fix.
+
+## Tuning, last
+
+No parameter is tuned until every process in this plan and in
+[plan-erosion.md](plan-erosion.md) is in: erosion changes mountain heights,
+and tuning `arc`, the speed curve or K against an incomplete model would fit
+the settings to its gaps. Until then, each change is checked against its
+target measures with the defaults, on three seeds.
+
+The final calibration is one joint sweep: a script runs `--set`
+combinations on several seeds and scores them against Earth (hypsometry
+distance, plus a penalty for each measure outside its target). Settings
+Earth constrains directly (plate speeds, continental fraction, collision 1)
+are fixed; the free ones (`arc`, `relax`, the slab-pull law's constants,
+erosion K, m, κ) are swept.
 
 ## Checkpoints
 

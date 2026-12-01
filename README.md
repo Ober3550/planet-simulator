@@ -331,6 +331,7 @@ zig build run -- --layer height                       # start on a layer: plates
 zig build run -- --layer height --grey equalised      # height grey scale: linear, stretched (default), equalised
 zig build run -- --erosion --bench 200 --dump out/w   # run 100 Myr, then dump the fields for:
 python3 tools/compare.py out/w                        # compare with Earth's relief (ETOPO1, downloaded once)
+zig build run -- --set slab_pull=0                    # set any numeric plate setting (here: speeds ignore plate type)
 zig build run -- --rotation-test                      # icosphere topology check (rotating stripes)
 zig build run -Doptimize=ReleaseFast -- --bench 400   # GPU timings per kernel and per iteration, then exit
 zig build test                                        # pure-Zig unit tests (topology maths, plate generation)

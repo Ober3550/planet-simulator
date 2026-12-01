@@ -1,7 +1,9 @@
 # Plan: erosion and surface processes (after tectonics)
 
 Status: planned, not started; begins once [plan-tectonics.md](plan-tectonics.md)
-is done. The current state and its causes are in
+is done. Processes first, tuning last: E1's sweep of K, m and κ joins the
+joint calibration after E6 (plan-tectonics.md, "Tuning, last"); only E1's
+resolution scaling of K is done in order. The current state and its causes are in
 [terrain-progress.md](terrain-progress.md).
 
 ## Starting point

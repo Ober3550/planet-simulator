@@ -75,6 +75,7 @@ const usage =
     \\  --plates N               number of tectonic plates, 2-64 (default 14)
     \\  --iterations N           iterations to run, then stop (default 400)
     \\  --myr-per-iteration X    simulated Myr per iteration (default 0.5)
+    \\  --set NAME=VALUE         set any numeric plate setting (e.g. slab_pull=0, speed_scale=0.5)
     \\  --paused                 start paused
     \\  --torus                  flat torus world instead of the sphere
     \\  --chunks N               torus chunks per side (default 4)
@@ -166,6 +167,9 @@ fn parseArgs(args: []const [:0]const u8) !Options {
         } else if (std.mem.eql(u8, a, "--capture-every") and has_value) {
             i += 1;
             o.capture_every = try std.fmt.parseFloat(f64, args[i]);
+        } else if (std.mem.eql(u8, a, "--set") and has_value) {
+            i += 1;
+            try setPlateConfig(&o.plates, args[i]);
         } else {
             log.err("unknown argument: {s}\n" ++ usage, .{a});
             return error.InvalidArguments;
@@ -176,6 +180,25 @@ fn parseArgs(args: []const [:0]const u8) !Options {
         return error.InvalidArguments;
     }
     return o;
+}
+
+/// `--set NAME=VALUE`: any numeric field of the plate config, by name.
+fn setPlateConfig(cfg: *plates_mod.Config, arg: []const u8) !void {
+    const eq = std.mem.indexOfScalar(u8, arg, '=') orelse return error.InvalidArguments;
+    const name, const value = .{ arg[0..eq], arg[eq + 1 ..] };
+    const info = @typeInfo(plates_mod.Config).@"struct";
+    inline for (info.field_names, info.field_types) |field, T| {
+        if (std.mem.eql(u8, field, name)) {
+            switch (@typeInfo(T)) {
+                .float => @field(cfg, field) = try std.fmt.parseFloat(T, value),
+                .int => @field(cfg, field) = try std.fmt.parseInt(T, value, 10),
+                else => return error.InvalidArguments,
+            }
+            return;
+        }
+    }
+    log.err("--set: no plate setting named {s}", .{name});
+    return error.InvalidArguments;
 }
 
 fn optionsGrid(o: Options) Grid {
@@ -443,6 +466,14 @@ fn bench(gpu: *Gpu, gpa: std.mem.Allocator, io: std.Io, g: Grid, options: Option
         const steps = tr.config.steps_per_iteration;
         p.regenerate(gpu, options.plates);
         tr.reset(gpu, &p);
+        if (options.dump) |path| {
+            // FILE.start.crust: the starting crust, for budgets over the run.
+            const bytes = try gpu.readBuffer(gpa, p.cur_crust);
+            defer gpa.free(bytes);
+            var name_buf: [1024]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buf, "{s}.start.crust", .{path});
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = name, .data = bytes });
+        }
         gpu.waitIdle();
         const t1 = c.glfwGetTime();
         for (0..iterations) |_| {
@@ -661,6 +692,8 @@ fn drawTectonicsTab(sim: *Plates, pu: *PlateUi) void {
 
     c.igSeparatorText("Motion");
     changed = c.igSliderFloat("Speed scale", &cfg.speed_scale, 0.1, 3, "%.2f", 0) or changed;
+    changed = c.igSliderFloat("Slab pull", &cfg.slab_pull, 0, 1, "%.2f", 0) or changed;
+    c.igSetItemTooltip("How much speed follows plate type: oceanic plates 5-10 cm/yr, continental 1-3 cm/yr.\n0: speeds ignore plate type.");
     changed = c.igSliderFloat("Myr / iteration", &cfg.myr_per_iteration, 0.1, 5, "%.2f", 0) or changed;
     c.igTextDisabled("Keyframes: %llu (every %.2f Myr)", @as(c_ulonglong, sim.keyframes), sim.anchor_interval);
 

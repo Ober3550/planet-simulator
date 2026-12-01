@@ -155,6 +155,15 @@ Why:
 - Dead-straight plate edges.
 - Staircase coastlines (nearest-texel resampling at keyframes).
 
+## 4a. Tectonics plan progress
+
+T0 (measures) and T1 (plate speed by plate type) are done; results are in
+[plan-tectonics.md](plan-tectonics.md). On the default sphere, continental
+area at 100 Myr rose from 26% to 32.5%, land from 21% to 25%, and the
+hypsometry distance fell from 1218 m to 992 m. Inland relief is now measured
+by `compare.py`: Earth 333 m at the median by its definition (the 465 m above
+came from an earlier ad hoc version), ours 143 m.
+
 ## 5. Next steps
 
 Two plans, tectonics first, because erosion only reshapes the relief
@@ -175,6 +184,6 @@ tectonics gives it:
 ```sh
 zig build -Doptimize=ReleaseFast
 ./zig-out/bin/planet-simulator --erosion --bench 200 --dump out/w   # 100 Myr, sphere
-python3 tools/compare.py out/w                                    # table, out/w_compare/*.png|svg
+python3 tools/compare.py out/w                                    # tables; out/w_compare/*.png, .svg, measures.json
 ./zig-out/bin/planet-simulator --erosion --layer height --grey equalised
 ```
