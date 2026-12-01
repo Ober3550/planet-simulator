@@ -84,7 +84,10 @@ pub const Config = struct {
     /// runoff from land (`rain`). Earth: open water ~1.2 m/yr against land
     /// runoff ~0.3 m/yr, so ~4. A lake whose inflow cannot supply it stands
     /// below its spill point (terrain_lake.wgsl); 0 fills every depression.
-    evaporation: f32 = 4,
+    /// Set to 1: more lakes spill, joining basins into longer rivers (big
+    /// river texels 1.5 → 2.0% of land on seed 1, 1.3 → 1.6% on seed 2 at
+    /// 100 Myr). Extra lakes drain once uplift stops, as outlets incise.
+    evaporation: f32 = 1,
     /// Davy & Lague deposition coefficient G: a river deposits G / (its
     /// drainage in texels) of its sediment flux per texel; ~1 (Yuan et al.
     /// 2019). 0 is detachment-limited (rock leaves the system).
