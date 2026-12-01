@@ -19,7 +19,9 @@ tools/.cache/), and prints the measures side by side:
     texels) where the whole window is above sea level
   - crust (ours, with Earth reference values): continental area now and at
     the start (FILE.start.crust), continental volume kept, sea-floor age
-  - ours only: lakes and rivers
+  - lakes by size (ours vs Earth's real lakes and Earth's filled DEM) and
+    river mainstem lengths by the same priority-flood routing on both, on
+    one 0.25° grid (the sphere resampled; see `drainage`)
 
 It also writes FILE_compare/side_by_side.png (both maps in the stretched grey
 scale of the Height layer) and FILE_compare/hypsometry.svg. Area-weighted on
@@ -252,6 +254,174 @@ CRUST_EARTH = {
 # ── Images ───────────────────────────────────────────────────────────────────
 
 
+# ── Rivers and lakes on a regular grid ──────────────────────────────────────
+#
+# Rivers and lakes are measured on one grid for both worlds: the sphere is
+# resampled onto Earth's 0.25° latitude-longitude grid (nearest texel), the
+# torus is its own mosaic (wrapping both ways). Rivers come from a priority
+# flood of the bare terrain (every depression filled, a 1 mm gradient across
+# it), D8 steepest descent, and the longest flow path to each outlet, so they
+# measure the valleys carved, not where the simulator's lakes stand. D8 at
+# 0.25° misses meanders: the Nile measures ~5400 km against ~6650 km.
+
+# Real lakes, natural (Earth's DEM cannot show them: it gives the water
+# surface). Counts from lists of lakes by area; >= 1000 km² from the ~10×
+# more lakes per size class down (Messager et al. 2016, HydroLAKES).
+EARTH_REAL_LAKES = {"lake area % of land": "1.8", ">= 1000 km2": "~150", ">= 10^4 km2": "~15",
+                    ">= 10^5 km2": "1", "largest (10^3 km2)": "371 (Caspian)"}
+
+_RL = np.arctan(0.5)
+
+
+def _ico_corners():
+    """Tile corners (c00, c10, c01, c11), as icosphere.zig."""
+    up = lambda i: np.array([np.cos(_RL) * np.cos(i * 2 * np.pi / 5), np.cos(_RL) * np.sin(i * 2 * np.pi / 5), np.sin(_RL)])
+    lo = lambda i: np.array([np.cos(_RL) * np.cos(i * 2 * np.pi / 5 + np.pi / 5), np.cos(_RL) * np.sin(i * 2 * np.pi / 5 + np.pi / 5), -np.sin(_RL)])
+    north, south = np.array([0, 0, 1.0]), np.array([0, 0, -1.0])
+    return [(north, up(i), up(i + 1), lo(i)) for i in range(5)] + [(up(i + 1), lo(i), lo(i + 1), south) for i in range(5)]
+
+
+def sphere_to_latlon(a, n, lat):
+    """Nearest-texel resample of sphere tiles a[tile, t, s] onto the grid
+    whose rows have latitudes `lat` (degrees, 1D) and Earth's longitudes."""
+    W = 1440
+    la = np.radians(lat)[:, None]
+    lo = np.radians(-180 + (np.arange(W) + 0.5) * 360 / W)[None, :]
+    p = np.stack(np.broadcast_arrays(np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la) + 0 * lo), -1)
+    out = np.full(p.shape[:2], np.nan, np.float64)
+    for tile, (c00, c10, c01, c11) in enumerate(_ico_corners()):
+        # Lower triangle: c00 + s e1 + t e2; upper: c11 + (1 − s)(c01 − c11) + (1 − t)(c10 − c11).
+        for o, e1, e2, upper in ((c00, c10 - c00, c01 - c00, False), (c11, c01 - c11, c10 - c11, True)):
+            nrm = np.cross(e1, e2)
+            k = p @ nrm
+            ok = k > 1e-9
+            q = p * ((nrm @ o) / np.where(ok, k, 1))[..., None] - o
+            gi = np.linalg.inv(np.array([[e1 @ e1, e1 @ e2], [e1 @ e2, e2 @ e2]]))
+            a1, a2 = q @ e1, q @ e2
+            u, v = gi[0, 0] * a1 + gi[0, 1] * a2, gi[1, 0] * a1 + gi[1, 1] * a2
+            m = ok & (u >= -1e-9) & (v >= -1e-9) & (u + v <= 1 + 1e-9) & np.isnan(out)
+            s_, t_ = (1 - u, 1 - v) if upper else (u, v)
+            x = np.clip((s_ * n).astype(int), 0, n - 1)
+            y = np.clip((t_ * n).astype(int), 0, n - 1)
+            out[m] = a[tile, y[m], x[m]]
+    return out
+
+
+def grid_of(meta, a):
+    """Our field on the measuring grid, and per-row cell height (km) and
+    width (km) and whether rows wrap."""
+    if meta["kind"] == "torus":
+        g = tile_mosaic(meta, a).astype(np.float64)
+        tk = meta["texel_km"]
+        return g, tk, np.full(g.shape[0], tk), True
+    lat = np.linspace(90, -90, ETOPO_SHAPE[0])
+    g = sphere_to_latlon(a, meta["n"], lat)
+    dy = EARTH_DEG_KM * 0.25
+    return g, dy, dy * np.cos(np.radians(lat)), False
+
+
+def drainage(z, sea, dy_km, dx_km, wrap_y):
+    """Priority-flood D8 on a grid that wraps in x (and in y if wrap_y).
+    Returns (outlet drainage areas km², outlet mainstem lengths km)."""
+    import heapq
+    H, W = z.shape
+    fill = np.where(sea, 0.0, z).astype(np.float64)
+    done = sea.copy()
+    coast = np.zeros_like(sea)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            coast |= np.roll(np.roll(sea, dy, 0), dx, 1) if wrap_y else _shift_rows(np.roll(sea, dx, 1), dy)
+    coast &= ~sea
+    pq = [(float(z[y, x]), int(y), int(x)) for y, x in zip(*np.nonzero(coast))]
+    done |= coast
+    heapq.heapify(pq)
+    order = []
+    while pq:
+        f, y, x = heapq.heappop(pq)
+        order.append(y * W + x)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                yy, xx = y + dy, (x + dx) % W
+                if wrap_y:
+                    yy %= H
+                if 0 <= yy < H and not done[yy, xx]:
+                    done[yy, xx] = True
+                    v = max(float(z[yy, xx]), f + 1e-3)
+                    fill[yy, xx] = v
+                    heapq.heappush(pq, (v, yy, xx))
+    flat, seaf = fill.ravel(), sea.ravel()
+    ys, xs = np.divmod(np.arange(H * W), W)
+    rec, dist, best = np.full(H * W, -1), np.zeros(H * W), np.zeros(H * W)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy == 0 and dx == 0:
+                continue
+            yy = (ys + dy) % H if wrap_y else np.clip(ys + dy, 0, H - 1)
+            j = yy * W + (xs + dx) % W
+            d = np.hypot(dy * dy_km, dx * dx_km[ys])
+            slope = (flat - flat[j]) / d
+            upd = (slope > best) & (wrap_y | (yy == ys + dy))
+            best[upd], rec[upd], dist[upd] = slope[upd], j[upd], d[upd]
+    acc = np.where(seaf, 0.0, (dy_km * dx_km)[ys])
+    length = np.zeros(H * W)
+    for i in reversed(order):  # highest first
+        r = rec[i]
+        if r >= 0 and not seaf[r]:
+            acc[r] += acc[i]
+            length[r] = max(length[r], length[i] + dist[i])
+    outs = np.array([i for i in order if rec[i] >= 0 and seaf[rec[i]]], dtype=np.int64)
+    return acc[outs], length[outs] + dist[outs]
+
+
+def _shift_rows(a, dy):
+    """a shifted by dy rows, without wrapping (vacated rows False)."""
+    out = np.zeros_like(a)
+    if dy > 0:
+        out[dy:] = a[:-dy]
+    elif dy < 0:
+        out[:dy] = a[-dy:]
+    else:
+        out[:] = a
+    return out
+
+
+def river_measures(area, length):
+    """Rivers: outlets draining >= 10^4 km², by mainstem length."""
+    r = area >= 1e4
+    top = np.argsort(area)[::-1][:10]
+    return {
+        "rivers (basin >= 10^4 km2)": int(r.sum()),
+        "mean length km": float(length[r].mean()) if r.any() else 0.0,
+        "median length km": float(np.median(length[r])) if r.any() else 0.0,
+        ">= 1000 km": int((length[r] >= 1000).sum()),
+        ">= 2000 km": int((length[r] >= 2000).sum()),
+        ">= 4000 km": int((length[r] >= 4000).sum()),
+        "longest km": float(length.max()) if len(length) else 0.0,
+        "10 largest basins: median length km": float(np.median(length[top])) if len(top) else 0.0,
+        "largest basin M km2": float(area.max() / 1e6) if len(area) else 0.0,
+    }
+
+
+def earth_rivers(z, lat):
+    """Earth's rivers by `drainage`, without Antarctica."""
+    el = lat[:, 0]
+    dy = EARTH_DEG_KM * 0.25
+    return river_measures(*drainage(z, (z <= 0) | (el[:, None] < -60), dy, dy * np.cos(np.radians(el)), False))
+
+
+def our_rivers_and_lakes(meta, h, depth_m):
+    g, dy, dx, wrap_y = grid_of(meta, h)
+    rivers = river_measures(*drainage(g, g <= 0, dy, dx, wrap_y))
+    surface = meta.get("lake_surface")
+    lakes = None
+    if surface is not None:
+        d, *_ = grid_of(meta, surface - h)
+        land = g > 0
+        area = np.broadcast_to((dy * dx)[:, None], g.shape)
+        lakes = lake_inventory(lake_labels(land & (d >= depth_m), wrap_x=True), area, area[land].sum())
+    return rivers, lakes
+
+
 def lake_labels(mask, wrap_x=False):
     """8-connected components of a 2D mask (union-find); -1 outside it."""
     H, W = mask.shape
@@ -293,7 +463,8 @@ def lake_inventory(labels, area, land_area):
     """Count and size classes (km²) of labelled lakes."""
     m = labels >= 0
     if not m.any():
-        return {"lakes": 0, "lake area % of land": 0.0, ">= 1000 km2": 0, ">= 10^4 km2": 0, ">= 10^5 km2": 0, "largest (10^3 km2)": 0.0}
+        return {"lakes": 0, "lake area % of land": 0.0, ">= 1000 km2": 0, ">= 10^4 km2": 0, ">= 10^5 km2": 0, "largest (10^3 km2)": 0.0,
+                "mean of >= 1000 km2 (10^3 km2)": 0.0}
     _, inv = np.unique(labels[m], return_inverse=True)
     sizes = np.bincount(inv, weights=area[m])
     return {
@@ -303,6 +474,7 @@ def lake_inventory(labels, area, land_area):
         ">= 10^4 km2": int(np.sum(sizes >= 1e4)),
         ">= 10^5 km2": int(np.sum(sizes >= 1e5)),
         "largest (10^3 km2)": float(sizes.max() / 1e3),
+        "mean of >= 1000 km2 (10^3 km2)": float(sizes[sizes >= 1e3].mean() / 1e3) if np.any(sizes >= 1e3) else 0.0,
     }
 
 
@@ -462,8 +634,11 @@ def main():
         # Lakes: water at least 5 m over the bed. "Earth, filled" is Earth's
         # terrain under the same rule (every depression full to its spill
         # point, no evaporation); real lakes are far fewer (HydroLAKES).
-        ol = our_lakes(meta, h, water, 5.0)
+        rivers, ol = our_rivers_and_lakes(meta, h, 5.0)
+        if ol is None:
+            ol = our_lakes(meta, h, water, 5.0)
         el = earth_filled_lakes(z, lat, 5.0)
+        er_rivers = earth_rivers(z, lat)
         if "eroded" in meta:
             er, dp = meta["eroded"], meta["deposited"]
             sea = h <= 0
@@ -496,11 +671,18 @@ def main():
         measures["lakes"] = ol
         measures["earth filled lakes"] = el
         print()
-        print(f"| {'lakes (>= 5 m deep)':<26} | {'Earth, filled':>13} | {'ours':>8} |")
-        print(f"|{'-' * 28}|{'-' * 14}:|{'-' * 9}:|")
+        print(f"| {'lakes (>= 5 m deep)':<30} | {'Earth, real':>13} | {'Earth, filled':>13} | {'ours':>8} |")
+        print(f"|{'-' * 32}|{'-' * 14}:|{'-' * 14}:|{'-' * 9}:|")
         for key in ol:
-            print(f"| {key:<26} | {el[key]:>13.1f} | {ol[key]:>8.1f} |")
-        print("  real lakes (HydroLAKES, natural, >= 10 ha): 1.8% of land, ~59% of that area in lakes > 100 km²")
+            print(f"| {key:<30} | {EARTH_REAL_LAKES.get(key, ''):>13} | {el[key]:>13.1f} | {ol[key]:>8.1f} |")
+        print("  real lakes: natural; Earth, filled: every depression of Earth's DEM full to its spill point")
+        measures["rivers"] = rivers
+        measures["earth rivers"] = er_rivers
+        print()
+        print(f"| {'rivers (filled terrain, D8)':<38} | {'Earth':>8} | {'ours':>8} |")
+        print(f"|{'-' * 40}|{'-' * 9}:|{'-' * 9}:|")
+        for key in rivers:
+            print(f"| {key:<38} | {er_rivers[key]:>8.1f} | {rivers[key]:>8.1f} |")
         print(f"  undrained land: {100 * ((water >= 1e8) & land).sum() / land.sum():.2f}%;"
               f" largest drainage: {flow[land].max() * meta['texel_km'] ** 2 / 1e6:.2f} M km²")
 
