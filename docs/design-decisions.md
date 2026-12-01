@@ -229,6 +229,177 @@ lakes in blue.
   `--bench N --erosion --dump FILE` writes `FILE.height/.water/.flow/.crust`
   for offline checks.
 
+## Coupling across timescales and resolutions (research notes, not yet built)
+
+The terrain sim above couples erosion to every tectonic iteration at the
+tectonic resolution. These notes record what the literature says about
+coupling processes that run on different timescales, to guide the next
+design. Nothing here is implemented yet.
+
+### Response times, not raw speeds, decide what can be separated
+
+A process can be treated as being in equilibrium with a slower one only if it
+settles much faster than that slower one changes.
+
+| Process | Settles in | Driven by |
+|---|---|---|
+| River and lake water, weather | days to centuries | climate, terrain |
+| Climate pattern | decades to millennia | terrain, ice |
+| Soil and hillslopes | 10 kyr to 1 Myr | erosion rate |
+| River network and relief | 1–10+ Myr | uplift, climate, rock type |
+| Plate configuration | 10–100 Myr | mantle |
+
+- The response time of a stream-power river network is the time for a change
+  in uplift to sweep up it: for n = 1, τ ≈ ∫ dx / (K·A(x)^m) from outlet to
+  divide (Whipple & Tucker 1999; Whipple 2001). It comes out at about
+  1–10 Myr, and longer for hard rock, dry climates or small rivers.
+- With our default K (5e-8, m = 0.5), a large river's knickpoint moves about
+  50 km/Myr, so a 1,000 km river takes ~20 Myr to adjust: the same order as
+  plate motion. We are in the regime where the coupling matters.
+- So erosion is **not** cleanly separable from tectonics. Collisions start and
+  plates reorganise on comparable timescales, which is why real landscapes keep
+  transients: knickpoints still moving upstream, uplifted plateaus not yet
+  carved up (Tibet's interior, the Colorado Plateau), and rivers that held
+  their course while a range rose across them.
+- What *does* separate cleanly is the fast processes. Surface water and
+  climate can be taken as being in equilibrium with the current terrain at
+  every erosion step.
+
+### Erosion feeds back into tectonics
+
+- **Isostatic rebound:** cutting valleys removes mass, and the rebound can
+  raise peaks even while the mean surface lowers (Molnar & England 1990).
+  We approximate this with the `rebound` factor; a crust-thickness update
+  would be the physical version.
+- **Where rain falls controls where crust deforms:** windward erosion sets the
+  asymmetry and growth of a range (Willett 1999; Whipple & Meade 2004;
+  Beaumont et al. 2001 for the Himalaya). Whipple (2009) reviews how strong
+  the coupling is: real, but hard to measure.
+- **Sediment loading:** eroded rock piles up in foreland basins and on
+  continental margins, bends the plate down, and over 100+ Myr builds
+  continental shelves. At the moment our eroded rock simply disappears.
+
+Running all the tectonics first and eroding afterwards loses these feedbacks.
+
+### How coupled models do it
+
+- **Geodynamics:** operator splitting at a shared time step. The tectonic
+  model passes an uplift (velocity) field to the surface model, which erodes
+  and deposits and passes back the change in surface load. This works
+  because the erosion solver is implicit, linear-time and stable at large
+  time steps (Braun & Willett 2013, FastScape). Cascade (Braun & Sambridge
+  1997) moved the landscape's mesh points horizontally with the tectonics,
+  the same problem our `crust.w` offset solves.
+- **Graphics** simplifies:
+  - Cordonnier et al. (2016) take an uplift map and erode to a steady state.
+  - Cortial et al. (2019) run coarse plates, then add detail procedurally by
+    tectonic setting, with no erosion simulation.
+  - Schott et al. (2023) erode interactively under painted uplift.
+
+  None of them models the transient history.
+- **Climate and ice-sheet models** use *asynchronous coupling*: run the fast
+  system to equilibrium for a snapshot of the slow one, advance the slow one
+  over a long step with the fast system's averaged fluxes, and repeat. This
+  is the README's "separating timescales" idea.
+
+### Memory and scale: what needs the long history at high resolution
+
+- **Long memory, coarse scale:** crust thickness, rock type, buried sediment
+  layers, basins and shelves. They depend on the whole history but are broad
+  features.
+- **Short memory, fine scale:** valleys, river networks and ridgelines. They
+  forget anything older than about one response time (1–10 Myr), so their
+  detail depends mostly on recent uplift, climate and rock type.
+
+This suggests a two-stage design:
+1. **Coarse coupled run over the full history:** tectonics, erosion and
+   deposition together on the coarse grid, with mass balance, isostasy,
+   basin fill, sediment layers and rock exposure.
+2. **High-resolution downscaling at the chosen epoch:** start from the coarse
+   terrain plus procedural detail, and run fine-scale erosion through the
+   last ~10–20 Myr using the recorded **uplift rate and climate over that
+   period** (not just the final elevation: steady-state slope scales roughly
+   as (U/K)^(1/n)). Older history needs no fine resolution, because the fine
+   landscape would have forgotten it.
+
+Cautions:
+- **Rock type spans both scales.** It sets K, so a fine pass on the wrong rock
+  map gets the wrong relief, and the rock map comes from the coarse run.
+- **Climate is in the fast loop.** Rain controls where rock erodes, so the
+  fine pass needs a climate in equilibrium with its *own* terrain, not the
+  coarse one.
+
+### Rock, soil and sediment
+
+- **Layered materials:** Cordonnier et al. (2017), *Sculpting Mountains*, erode
+  a layered, folded subsurface with per-layer erodibility, which produces
+  hogbacks, cuestas and differential erosion. Benes & Forsbach (2001) and
+  Peytavie et al. (2009, *Arches*) store a stack of material layers per
+  texel: the practical data structure for a GPU heightfield.
+- **Erodibility varies by orders of magnitude with rock type** (Stock &
+  Montgomery 1999), which justifies a per-lithology K. A first mapping from
+  tectonics: craton → granite/gneiss (hard), arc → volcanic, oceanic →
+  basalt, accreted terrane → mixed, plus sedimentary rock where basins were
+  filled and later uplifted.
+- **Soil production:** bedrock turns into soil at P = P₀·e^(−h/h₀), which
+  decays with soil depth h (Heimsath et al. 1997). Steep, fast-eroding
+  mountains lose soil faster than it forms and end up as bare rock, while
+  lowlands accumulate it, without having to paint that in.
+- **Transport and deposition:** Davy & Lague (2009) and Yuan et al. (2019,
+  FastScape with deposition, including marine) let eroded material settle in
+  basins, deltas and on shelves.
+- **Lithification:** the graphics papers mostly skip it. Basin models compact
+  sediment with burial depth (Athy's law: porosity falls roughly exponentially
+  with depth). A cheap version: each deposited layer records its age and
+  becomes sedimentary rock (sand → sandstone, silt and clay → siltstone and
+  shale) with an intermediate K once it is old or deep enough.
+
+### Surface water steady state
+
+- The current `water` field is the **spill level** (every depression filled
+  to its outlet), which implicitly assumes unlimited rain and no evaporation.
+- Real lakes balance within years: a lake rises until inflow equals
+  evaporation from its surface plus overflow. Wet basins fill and spill; dry
+  ones stop below the rim with no outlet (the Caspian, the Dead Sea, Great
+  Salt Lake). Lakes cover roughly 2–4% of Earth's non-glaciated land; we
+  measure ~1.6% of land with the current defaults.
+- Options, in order of cost:
+  1. Fill to the rim (current).
+  2. **Per-basin balance:** label each lake and set its level where surface
+     area × evaporation = inflow, never above the rim. It fits the fast-loop
+     role above, and plugs into the climate stage later as rain minus
+     evaporation per texel.
+  3. Track actual water volume (pipe model, Mei et al. 2007; shallow water),
+     run to equilibrium separately at each erosion step. Expensive; only
+     worth it for high-resolution rivers.
+- **Ocean volume** should be conserved and sea level solved for (one global
+  sum per iteration) instead of fixing sea level at 0 m, so sea level rises
+  and falls as sea floor ages and continents thicken.
+
+### References for this section
+
+- Whipple & Tucker 1999, *Dynamics of the stream-power river incision model*, JGR.
+- Whipple 2001, *Fluvial landscape response time: how plausible is steady-state denudation?*, Am. J. Sci.
+- Willett & Brandon 2002, *On steady states in mountain belts*, Geology.
+- Molnar & England 1990, *Late Cenozoic uplift of mountain ranges and global climate change: chicken or egg?*, Nature.
+- Willett 1999, *Orogeny and orography: the effects of erosion on the structure of mountain belts*, JGR.
+- Beaumont et al. 2001, *Himalayan tectonics explained by extrusion of a low-viscosity crustal channel coupled to focused surface denudation*, Nature.
+- Whipple & Meade 2004, *Controls on the strength of coupling among climate, erosion, and deformation in two-sided, frictional orogenic wedges at steady state*, JGR.
+- Whipple 2009, *The influence of climate on the tectonic evolution of mountain belts*, Nature Geoscience.
+- Braun & Sambridge 1997, *Modelling landscape evolution on geological time scales* (Cascade), Basin Research.
+- Braun & Willett 2013, *A very efficient O(n), implicit and parallel method to solve the stream power equation*, Geomorphology.
+- Cordonnier et al. 2016, *Large Scale Terrain Generation from Tectonic Uplift and Fluvial Erosion*, CGF.
+- Cordonnier et al. 2017, *Sculpting Mountains: Interactive Terrain Modeling Based on Subsurface Geology*, IEEE TVCG.
+- Cortial et al. 2019, *Procedural Tectonic Planets*, CGF.
+- Schott et al. 2023, *Large-scale Terrain Authoring through Interactive Erosion Simulation*, ACM TOG.
+- Benes & Forsbach 2001, *Layered Data Representation for Visual Simulation of Terrain Erosion*, SCCG.
+- Peytavie et al. 2009, *Arches: a Framework for Modeling Complex Terrains*, CGF.
+- Stock & Montgomery 1999, *Geologic constraints on bedrock river incision using the stream power law*, JGR.
+- Heimsath et al. 1997, *The soil production function and landscape equilibrium*, Nature.
+- Davy & Lague 2009, *Fluvial erosion/transport equation of landscape evolution models revisited*, JGR.
+- Yuan et al. 2019, *A new efficient method to solve the stream power law model taking into account sediment deposition*, JGR Earth Surface.
+- Mei, Decaudin & Hu 2007, *Fast Hydraulic Erosion Simulation and Visualization on GPU*, Pacific Graphics.
+
 ## Performance (`--bench N`, `--dump FILE`)
 
 `--bench` times GPU work directly (per-kernel dispatch times, then a full run;
