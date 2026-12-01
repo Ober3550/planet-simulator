@@ -102,6 +102,42 @@ pub const Gpu = struct {
         }));
     }
 
+    /// Blocks until all submitted GPU work has finished.
+    pub fn waitIdle(self: *Gpu) void {
+        _ = c.wgpuDevicePoll(self.device, 1, null);
+    }
+
+    /// Copies a storage buffer (needs CopySrc) back to the CPU. Blocks.
+    pub fn readBuffer(self: *Gpu, gpa: std.mem.Allocator, src: c.WGPUBuffer) ![]u8 {
+        const size = c.wgpuBufferGetSize(src);
+        const readback = self.buffer("readback", c.WGPUBufferUsage_MapRead | c.WGPUBufferUsage_CopyDst, size);
+        defer c.wgpuBufferRelease(readback);
+        const encoder = c.wgpuDeviceCreateCommandEncoder(self.device, null);
+        defer c.wgpuCommandEncoderRelease(encoder);
+        c.wgpuCommandEncoderCopyBufferToBuffer(encoder, src, 0, readback, 0, size);
+        const commands = c.wgpuCommandEncoderFinish(encoder, null);
+        defer c.wgpuCommandBufferRelease(commands);
+        c.wgpuQueueSubmit(self.queue, 1, &commands);
+        const State = struct { done: bool = false, ok: bool = false };
+        var state: State = .{};
+        const cb = struct {
+            fn f(status: c.WGPUMapAsyncStatus, _: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+                const st: *State = @ptrCast(@alignCast(ud1));
+                st.ok = status == c.WGPUMapAsyncStatus_Success;
+                st.done = true;
+            }
+        }.f;
+        _ = c.wgpuBufferMapAsync(readback, c.WGPUMapMode_Read, 0, size, .{ .nextInChain = null, .mode = c.WGPUCallbackMode_AllowProcessEvents, .callback = cb, .userdata1 = &state, .userdata2 = null });
+        while (!state.done) {
+            _ = c.wgpuDevicePoll(self.device, 1, null);
+            c.wgpuInstanceProcessEvents(self.instance);
+        }
+        if (!state.ok) return error.MapFailed;
+        defer c.wgpuBufferUnmap(readback);
+        const mapped: [*]const u8 = @ptrCast(c.wgpuBufferGetConstMappedRange(readback, 0, size) orelse return error.MapFailed);
+        return gpa.dupe(u8, mapped[0..size]);
+    }
+
     /// A uniform buffer holding `value`.
     pub fn uniformBuffer(self: *Gpu, label: []const u8, value: anytype) c.WGPUBuffer {
         const b = self.buffer(label, c.WGPUBufferUsage_Uniform | c.WGPUBufferUsage_CopyDst, @sizeOf(@TypeOf(value)));

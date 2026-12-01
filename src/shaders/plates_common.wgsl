@@ -14,7 +14,18 @@ struct PlateParams {
     transform_ratio: f32, // |normal| < ratio·|v_rel| counts as a transform boundary
     boundary_width: f32,  // texels either side of a plate edge marked as boundary
     km_per_unit: f32,     // world unit in km (planet radius, or torus width)
-    _pad0: f32,
+    reach_radius: f32,    // world units a plate can move between keyframes (+ margin)
+}
+
+// Plate culling works on blocks of block_texels² texels (see plates_reach.wgsl).
+const block_texels = 16;
+
+fn blocks_per_side() -> u32 { return topo.grid.x / u32(block_texels); }
+
+fn block_index(tile: u32, xy: vec2i) -> u32 {
+    let nb = blocks_per_side();
+    let b = vec2u(clamp(xy / block_texels, vec2i(0), vec2i(i32(nb) - 1)));
+    return (tile * nb + b.y) * nb + b.x;
 }
 
 struct Plate {

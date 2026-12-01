@@ -326,6 +326,7 @@ zig build run -- --frames 300                         # smoke test: quit after 3
 zig build run -- --capture out --capture-every 25     # save globe/net BMPs every 25 Myr
 zig build run -- --torus --chunks 4 --tile-size 256   # flat wrapping world of 4x4 chunks of 256^2 texels
 zig build run -- --rotation-test                      # icosphere topology check (rotating stripes)
+zig build run -Doptimize=ReleaseFast -- --bench 400   # GPU timings per kernel and per iteration, then exit
 zig build test                                        # pure-Zig unit tests (topology maths, plate generation)
 ```
 

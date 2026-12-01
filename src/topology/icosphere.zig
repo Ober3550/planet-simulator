@@ -162,9 +162,9 @@ fn faceInverse(tile: u8, triangle: Triangle, o: Vec3, a: Vec3, b: Vec3) FaceInve
     return f;
 }
 
-/// Unit sphere point → tile coordinates. The containing face is the one whose
-/// plane the ray from the centre reaches first, i.e. the largest dot(p, normal).
-pub fn inverse(p: Vec3) TileCoord {
+/// The face containing p: the one whose plane the ray from the centre reaches
+/// first, i.e. the largest dot(p, normal). Full search over all 20 faces.
+pub fn faceOf(p: Vec3) usize {
     var best: usize = 0;
     var best_d: f64 = -2;
     for (faces, 0..) |f, i| {
@@ -174,7 +174,39 @@ pub fn inverse(p: Vec3) TileCoord {
             best = i;
         }
     }
-    const f = faces[best];
+    return best;
+}
+
+/// Same as `faceOf`, testing 4 candidates. Every face spans 72° of longitude,
+/// so the northern tile floor(lon / 72°) and the southern tile
+/// floor(lon / 72° − ½) hold the only faces that can contain p. Within `edge`
+/// of a sector edge it falls back to the full search. Mirrors
+/// `ico_face_of_fast` in icosphere.wgsl.
+pub fn faceOfFast(p: Vec3) usize {
+    const u = std.math.atan2(p[1], p[0]) * (5.0 / (2 * std.math.pi));
+    const edge = 1e-4;
+    const fa = u - @floor(u);
+    const fb = (u - 0.5) - @floor(u - 0.5);
+    if (@min(fa, 1 - fa) < edge or @min(fb, 1 - fb) < edge) return faceOf(p);
+    const a: usize = @intCast(@mod(@as(i64, @intFromFloat(@floor(u))), 5));
+    const b: usize = @intCast(@mod(@as(i64, @intFromFloat(@floor(u - 0.5))), 5));
+    const cands = [4]usize{ 2 * a, 2 * a + 1, 10 + 2 * b, 11 + 2 * b };
+    var best = cands[0];
+    var best_d = dot(p, faces[best].normal);
+    for (cands[1..]) |f| {
+        const d = dot(p, faces[f].normal);
+        if (d > best_d) {
+            best_d = d;
+            best = f;
+        }
+    }
+    return best;
+}
+
+/// Unit sphere point → tile coordinates.
+pub fn inverse(p: Vec3) TileCoord {
+    const f = faces[faceOf(p)];
+    const best_d = dot(p, f.normal);
     const q = p * splat(f.offset / best_d);
     return .{ .tile = f.tile, .s = dot(q, f.ms) + f.ks, .t = dot(q, f.mt) + f.kt };
 }
@@ -403,6 +435,25 @@ test "every tile edge is shared with exactly one other tile" {
             }
         }
         try testing.expectEqual(1, matches);
+    };
+}
+
+test "the 4-candidate face search agrees with the full search" {
+    var prng = std.Random.DefaultPrng.init(5);
+    for (0..200_000) |_| {
+        const p = randomUnit(prng.random());
+        try testing.expectEqual(faceOf(p), faceOfFast(p));
+    }
+    // Points on and just beside every sector edge (multiples of 36°), at all
+    // latitudes, including the poles.
+    for (0..10) |k| for (0..41) |j| for ([_]f64{ -1e-3, -1e-5, 0, 1e-5, 1e-3 }) |dl| {
+        const lon = @as(f64, @floatFromInt(k)) * std.math.pi / 5.0 + dl;
+        const lat = (@as(f64, @floatFromInt(j)) / 40.0 - 0.5) * std.math.pi;
+        const p = Vec3{ @cos(lat) * @cos(lon), @cos(lat) * @sin(lon), @sin(lat) };
+        const full = faceOf(p);
+        const fast = faceOfFast(p);
+        // At the poles several faces tie exactly; any of them is correct.
+        if (full != fast) try testing.expectApproxEqAbs(dot(p, faces[full].normal), dot(p, faces[fast].normal), 1e-12);
     };
 }
 

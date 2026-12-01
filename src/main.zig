@@ -70,6 +70,8 @@ const usage =
     \\  --frames N               quit after N frames (smoke tests)
     \\  --capture DIR            save globe/net BMPs to DIR
     \\  --capture-every X        capture interval in simulated time (default 2.5)
+    \\  --bench N                time N iterations on the GPU, log per-kernel times, exit
+    \\  --dump FILE              with --bench: write the final plate ids to FILE
     \\  --rotation-test          run the icosphere rotation test instead of plates
 ;
 
@@ -86,6 +88,10 @@ const Options = struct {
     /// simulated time (Myr for plates, seconds for the rotation test).
     capture_dir: ?[:0]const u8 = null,
     capture_every: f64 = 2.5,
+    /// Time `bench` iterations on the GPU (no window loop or vsync), log, exit.
+    bench: ?u32 = null,
+    /// With --bench: write the final plate ids here, to diff runs texel by texel.
+    dump: ?[]const u8 = null,
 };
 
 fn parseArgs(args: []const [:0]const u8) !Options {
@@ -96,6 +102,12 @@ fn parseArgs(args: []const [:0]const u8) !Options {
         const has_value = i + 1 < args.len;
         if (std.mem.eql(u8, a, "--paused")) {
             o.paused = true;
+        } else if (std.mem.eql(u8, a, "--bench") and has_value) {
+            i += 1;
+            o.bench = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--dump") and has_value) {
+            i += 1;
+            o.dump = args[i];
         } else if (std.mem.eql(u8, a, "--torus")) {
             o.torus = true;
         } else if (std.mem.eql(u8, a, "--chunks") and has_value) {
@@ -206,6 +218,7 @@ pub fn main(init: std.process.Init) !void {
     defer c.ui_backend_shutdown();
 
     const start_grid = optionsGrid(options);
+    if (options.bench) |iterations| return bench(&gpu, init.gpa, init.io, start_grid, options, iterations);
     var sim: Sim = if (options.rotation_test)
         .{ .rotation = RotationTest.init(&gpu, start_grid.n) }
     else
@@ -339,6 +352,31 @@ pub fn main(init: std.process.Init) !void {
 
         frames += 1;
         if (options.frame_limit) |limit| if (frames >= limit) break;
+    }
+}
+
+/// Per-kernel GPU times, then a full run of `iterations`; optionally
+/// dumps the final plate ids so variants can be compared texel for texel.
+fn bench(gpu: *Gpu, gpa: std.mem.Allocator, io: std.Io, g: Grid, options: Options, iterations: u32) !void {
+    var p = Plates.init(gpu, g, options.plates);
+    defer p.deinit();
+    gpu.waitIdle();
+    const k = p.benchKernels(gpu, 20);
+    // Warm up, then time the run from a fresh start.
+    p.advance(gpu, 20);
+    p.regenerate(gpu, options.plates);
+    gpu.waitIdle();
+    const t0 = c.glfwGetTime();
+    p.advance(gpu, iterations);
+    gpu.waitIdle();
+    const total = (c.glfwGetTime() - t0) * 1000;
+    log.info("bench {s} n={d} tiles={d} plates={d}: move {d:.3} boundary {d:.3} fill {d:.3} display {d:.3} reach {d:.3} ms/dispatch; run {d:.0} ms = {d:.3} ms/iteration, {d} keyframes", .{
+        @tagName(g.kind), g.n, g.tileCount(), p.config.plate_count, k[0], k[1], k[2], k[3], k[4], total, total / @as(f64, @floatFromInt(iterations)), p.keyframes,
+    });
+    if (options.dump) |path| {
+        const bytes = try gpu.readBuffer(gpa, p.cur_plate);
+        defer gpa.free(bytes);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
     }
 }
 

@@ -53,8 +53,38 @@ fn ico_face_of(p: vec3f) -> u32 {
     return best;
 }
 
+// Same result as ico_face_of, testing 4 candidates instead of 20 (about twice
+// as fast for the plate kernels). Every face spans 72° of longitude: northern
+// tile a = floor(lon / 72°) holds the faces at this longitude in the north,
+// southern tile b = floor(lon / 72° − ½) in the south. Mirrors `faceOf` in
+// icosphere.zig, which tests it against the full search.
+fn ico_face_of_fast(p: vec3f) -> u32 {
+    let u = atan2(p.y, p.x) * (5.0 / 6.2831853);
+    // Within a hair of a sector edge, rounding can pick the neighbouring
+    // sector: use the full search there.
+    let eps = 1e-4;
+    let fa = fract(u);
+    let fb = fract(u - 0.5);
+    if (min(fa, 1.0 - fa) < eps || min(fb, 1.0 - fb) < eps) {
+        return ico_face_of(p);
+    }
+    let a = u32(i32(floor(u)) + 5) % 5u;
+    let b = u32(i32(floor(u - 0.5)) + 5) % 5u;
+    let cands = vec4u(2u * a, 2u * a + 1u, 10u + 2u * b, 11u + 2u * b);
+    var best = cands.x;
+    var best_d = dot(p, topo.faces[cands.x].plane.xyz);
+    for (var i = 1; i < 4; i++) {
+        let d = dot(p, topo.faces[cands[i]].plane.xyz);
+        if (d > best_d) {
+            best_d = d;
+            best = cands[i];
+        }
+    }
+    return best;
+}
+
 fn ico_inverse(p: vec3f) -> TileCoord {
-    let face = topo.faces[ico_face_of(p)];
+    let face = topo.faces[ico_face_of_fast(p)];
     let q = p * (face.plane.w / dot(p, face.plane.xyz));
     return TileCoord(face.info.x, vec2f(dot(q, face.ms.xyz) + face.ms.w, dot(q, face.mt.xyz) + face.mt.w));
 }

@@ -104,8 +104,11 @@ pub const Params = extern struct {
     transform_ratio: f32 = 0.5,
     boundary_width: f32 = 1.5,
     km_per_unit: f32 = 6371,
-    _pad: f32 = 0,
+    reach_radius: f32 = 0,
 };
+
+/// Culling block size (texels per side); tile sizes must be multiples of it.
+const block_texels = 16;
 
 pub const flag_boundaries: u32 = 1;
 pub const flag_arrows: u32 = 2;
@@ -251,6 +254,10 @@ pub const Plates = struct {
     cur_plate: c.WGPUBuffer,
     cur_crust: c.WGPUBuffer,
     boundary: c.WGPUBuffer,
+    /// Per culling block: plates owning keyframe texels in it, and plates that
+    /// can reach it before the next keyframe (64-bit masks).
+    presence: c.WGPUBuffer,
+    reach: c.WGPUBuffer,
     /// Packed RGBA8 per texel (halos included), drawn by the views.
     display: c.WGPUBuffer,
 
@@ -259,6 +266,10 @@ pub const Plates = struct {
     boundary_pipeline: c.WGPUComputePipeline,
     display_pipeline: c.WGPUComputePipeline,
     fill_pipeline: c.WGPUComputePipeline,
+    presence_pipeline: c.WGPUComputePipeline,
+    reach_pipeline: c.WGPUComputePipeline,
+    presence_group: c.WGPUBindGroup,
+    reach_group: c.WGPUBindGroup,
     init_group: c.WGPUBindGroup,
     move_group: c.WGPUBindGroup,
     boundary_group: c.WGPUBindGroup,
@@ -273,6 +284,9 @@ pub const Plates = struct {
     keyframes: u64 = 0,
 
     pub fn init(gpu: *Gpu, grid: Grid, config: Config) Plates {
+        std.debug.assert(grid.n % block_texels == 0);
+        const nb = grid.n / block_texels;
+        const blocks: u64 = @as(u64, nb) * nb * grid.tileCount();
         const texels = grid.totalTexels(halo);
         const storage = c.WGPUBufferUsage_Storage | c.WGPUBufferUsage_CopyDst | c.WGPUBufferUsage_CopySrc;
 
@@ -289,6 +303,12 @@ pub const Plates = struct {
             .cur_plate = gpu.buffer("plate", storage, texels * 4),
             .cur_crust = gpu.buffer("crust", storage, texels * 8),
             .boundary = gpu.buffer("boundary", storage, texels * 4),
+            .presence = gpu.buffer("plate presence", storage, blocks * 8),
+            .reach = gpu.buffer("plate reach", storage, blocks * 8),
+            .presence_pipeline = gpu.computePipeline("plates presence", shader(grid.kind, "plates_presence.wgsl")),
+            .reach_pipeline = gpu.computePipeline("plates reach", shader(grid.kind, "plates_reach.wgsl")),
+            .presence_group = undefined,
+            .reach_group = undefined,
             .display = gpu.buffer("plates display", storage, texels * 4),
             .init_pipeline = gpu.computePipeline("plates init", shader(grid.kind, "plates_init.wgsl")),
             .move_pipeline = gpu.computePipeline("plates move", shader(grid.kind, "plates_move.wgsl")),
@@ -309,8 +329,11 @@ pub const Plates = struct {
         const common = [_]Gpu.Binding{ .{ .buffer = self.topology }, .{ .buffer = self.params_buffer }, .{ .buffer = self.plates_buffer } };
         self.init_group = makeGroup(gpu, self.init_pipeline, &(common ++ [_]Gpu.Binding{ .{ .buffer = self.key_plate }, .{ .buffer = self.key_crust } }));
         self.move_group = makeGroup(gpu, self.move_pipeline, &(common ++ [_]Gpu.Binding{
-            .{ .buffer = self.key_plate }, .{ .buffer = self.key_crust }, .{ .buffer = self.cur_plate }, .{ .buffer = self.cur_crust },
+            .{ .buffer = self.key_plate },  .{ .buffer = self.key_crust },  .{ .buffer = self.cur_plate }, .{ .buffer = self.cur_crust },
+            .{ .buffer = self.reach },
         }));
+        self.presence_group = makeGroup(gpu, self.presence_pipeline, &.{ .{ .buffer = self.topology }, .none, .none, .{ .buffer = self.key_plate }, .{ .buffer = self.presence } });
+        self.reach_group = makeGroup(gpu, self.reach_pipeline, &.{ .{ .buffer = self.topology }, .{ .buffer = self.params_buffer }, .none, .{ .buffer = self.presence }, .{ .buffer = self.reach } });
         self.boundary_group = makeGroup(gpu, self.boundary_pipeline, &(common ++ [_]Gpu.Binding{ .{ .buffer = self.cur_plate }, .{ .buffer = self.boundary } }));
         self.display_group = makeGroup(gpu, self.display_pipeline, &(common ++ [_]Gpu.Binding{
             .{ .buffer = self.cur_plate }, .{ .buffer = self.cur_crust }, .{ .buffer = self.boundary }, .{ .buffer = self.display },
@@ -332,6 +355,9 @@ pub const Plates = struct {
     }
 
     pub fn deinit(self: *Plates) void {
+        for ([_]c.WGPUBindGroup{ self.presence_group, self.reach_group }) |g| c.wgpuBindGroupRelease(g);
+        for ([_]c.WGPUComputePipeline{ self.presence_pipeline, self.reach_pipeline }) |p| c.wgpuComputePipelineRelease(p);
+        for ([_]c.WGPUBuffer{ self.presence, self.reach }) |b| c.wgpuBufferRelease(b);
         for ([_]c.WGPUBindGroup{ self.init_group, self.move_group, self.boundary_group, self.display_group, self.fill_groups[0], self.fill_groups[1] }) |g| c.wgpuBindGroupRelease(g);
         for ([_]c.WGPUComputePipeline{ self.init_pipeline, self.move_pipeline, self.boundary_pipeline, self.display_pipeline, self.fill_pipeline }) |p| c.wgpuComputePipelineRelease(p);
         for ([_]c.WGPUBuffer{ self.display, self.boundary, self.cur_crust, self.cur_plate, self.key_crust, self.key_plate, self.plates_buffer, self.params_buffer, self.topology }) |b| c.wgpuBufferRelease(b);
@@ -371,6 +397,16 @@ pub const Plates = struct {
         self.t_anchor = 0;
         self.keyframes = 0;
         self.anchor_interval = anchorInterval(self.plates(), self.grid);
+        {
+            // Furthest any plate moves before the keyframe is renewed (the last
+            // iteration can overshoot by one step), plus 10% for the tangent-plane
+            // sampling and two texels for nearest-texel rounding.
+            var max_speed: f64 = 0;
+            for (self.plates()) |p| max_speed = @max(max_speed, p.motion[3]);
+            const reach = max_speed * (self.anchor_interval + self.config.myr_per_iteration);
+            self.params.reach_radius = @floatCast(reach * 1.1 + 2 * self.grid.texelUnits());
+        }
+        c.wgpuQueueWriteBuffer(gpu.queue, self.params_buffer, 0, &self.params, @sizeOf(Params));
         c.wgpuQueueWriteBuffer(gpu.queue, self.plates_buffer, 0, &self.plate_table, @sizeOf([max_plates]PlateGpu));
         c.wgpuQueueWriteBuffer(gpu.queue, self.params_buffer, 0, &self.params, @sizeOf(Params));
 
@@ -382,7 +418,51 @@ pub const Plates = struct {
         gpu_mod.dispatchTiles(pass, self.boundary_pipeline, self.boundary_group, self.grid.n, self.grid.tileCount());
         c.wgpuComputePassEncoderEnd(pass);
         c.wgpuComputePassEncoderRelease(pass);
+        self.recordCull(encoder);
         submit(gpu, encoder);
+    }
+
+    /// Rebuilds the per-block plate masks from the keyframe.
+    fn recordCull(self: *Plates, encoder: c.WGPUCommandEncoder) void {
+        c.wgpuCommandEncoderClearBuffer(encoder, self.presence, 0, c.wgpuBufferGetSize(self.presence));
+        const pass = c.wgpuCommandEncoderBeginComputePass(encoder, null);
+        gpu_mod.dispatchTiles(pass, self.presence_pipeline, self.presence_group, self.grid.n, self.grid.tileCount());
+        gpu_mod.dispatchTiles(pass, self.reach_pipeline, self.reach_group, self.grid.n / block_texels, self.grid.tileCount());
+        c.wgpuComputePassEncoderEnd(pass);
+        c.wgpuComputePassEncoderRelease(pass);
+    }
+
+    /// GPU time per dispatch of each kernel (move, boundary, fill, display,
+    /// reach), in ms, at mid-interval. Restarts the run afterwards.
+    pub fn benchKernels(self: *Plates, gpu: *Gpu, reps: u32) [5]f64 {
+        self.t_anchor = self.anchor_interval * 0.5;
+        self.params.t_anchor = @floatCast(self.t_anchor);
+        c.wgpuQueueWriteBuffer(gpu.queue, self.params_buffer, 0, &self.params, @sizeOf(Params));
+        const Job = struct { p: c.WGPUComputePipeline, g: c.WGPUBindGroup, extent: u32 };
+        const jobs = [_]Job{
+            .{ .p = self.move_pipeline, .g = self.move_group, .extent = self.grid.n },
+            .{ .p = self.boundary_pipeline, .g = self.boundary_group, .extent = self.grid.n },
+            .{ .p = self.fill_pipeline, .g = self.fill_groups[0], .extent = self.grid.n },
+            .{ .p = self.display_pipeline, .g = self.display_group, .extent = self.grid.n + 2 * halo },
+            .{ .p = self.reach_pipeline, .g = self.reach_group, .extent = self.grid.n / block_texels },
+        };
+        var out: [5]f64 = undefined;
+        for (jobs, 0..) |j, i| {
+            gpu.waitIdle();
+            const t0 = c.glfwGetTime();
+            const encoder = c.wgpuDeviceCreateCommandEncoder(gpu.device, null);
+            defer c.wgpuCommandEncoderRelease(encoder);
+            const pass = c.wgpuCommandEncoderBeginComputePass(encoder, null);
+            for (0..reps) |_| gpu_mod.dispatchTiles(pass, j.p, j.g, j.extent, self.grid.tileCount());
+            c.wgpuComputePassEncoderEnd(pass);
+            c.wgpuComputePassEncoderRelease(pass);
+            submit(gpu, encoder);
+            gpu.waitIdle();
+            out[i] = (c.glfwGetTime() - t0) * 1000 / @as(f64, @floatFromInt(reps));
+        }
+        self.regenerate(gpu, self.config);
+        gpu.waitIdle();
+        return out;
     }
 
     /// Runs up to `count` iterations. Each is its own submission, because the
@@ -415,6 +495,7 @@ pub const Plates = struct {
                 c.wgpuCommandEncoderCopyBufferToBuffer(encoder, self.cur_crust, 0, self.key_crust, 0, c.wgpuBufferGetSize(self.cur_crust));
                 self.t_anchor = 0;
                 self.keyframes += 1;
+                self.recordCull(encoder);
             }
 
             pass = c.wgpuCommandEncoderBeginComputePass(encoder, null);

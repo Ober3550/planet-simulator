@@ -168,6 +168,41 @@ this file records the choices made while building, and the reasons for them.
   sea-floor age is banded at keyframe intervals (gap crust starts at age 0 at
   the keyframe); continental collisions do not yet stop or merge plates.
 
+## Performance (`--bench N`, `--dump FILE`)
+
+`--bench` times GPU work directly (per-kernel dispatch times, then a full run;
+no window loop or vsync). `--dump` writes the final plate ids so a change can
+be checked texel for texel. Measured on an M1 Pro, seed 7, 400 iterations:
+
+| | before | now |
+|---|---|---|
+| sphere 10 × 512², 14 plates | 15.3–16.3 ms/iteration | 4.2 |
+| sphere 10 × 512², 40 plates | 36.2 | 5.2 |
+| torus 3×3 × 512², 14 plates | 2.6 | 2.0 |
+
+Both changes are exact (identical plate ids to the original code):
+
+- **4-candidate face search** (`ico_face_of_fast`). The sphere's inverse map
+  was testing all 20 faces, once per plate per texel in the move kernel and
+  four times per texel in boundary/fill. Each face spans 72° of longitude, so
+  only both triangles of one northern and one southern tile can contain a
+  point. Within 1e-4 of a sector edge it falls back to the full search
+  (without that, one texel in 2.6 M differed). Halves every sphere kernel.
+  `faceOfFast` in icosphere.zig mirrors it and is tested against the full
+  search.
+- **Per-block plate culling.** At each keyframe, `plates_presence` marks the
+  plates owning texels in each 16×16 block and `plates_reach` widens that to
+  every plate within `reach_radius` (the furthest any plate moves before the
+  next keyframe, +10% and 2 texels of slack). The move kernel only tests
+  plates in its block's mask: 2–3 instead of all of them. Conservative, so
+  exact. Costs ~1.6 ms per keyframe (~0.2 ms per iteration).
+- **Tried and dropped:** per-plate rotation matrices built on the CPU each
+  iteration, replacing the per-texel Rodrigues sin/cos. Only ~5% faster, and
+  the f64 → f32 matrix changed 0.02% of texels.
+- What remains on the sphere is mostly the inverse map itself (gnomonic
+  projection + atan2): a sphere iteration still costs ~2× a torus one at the
+  same texel count.
+
 ## Simulation plan (summary; see the README for details)
 
 1. **Topology test (`--rotation-test`):** diagonal stripes rotated rigidly, 5 s
