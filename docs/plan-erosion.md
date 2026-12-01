@@ -1,0 +1,160 @@
+# Plan: erosion and surface processes (after tectonics)
+
+Status: planned, not started; begins once [plan-tectonics.md](plan-tectonics.md)
+is done. The current state and its causes are in
+[terrain-progress.md](terrain-progress.md).
+
+## Starting point
+
+The tectonics changes alter the landscape erosion works on: more continent,
+gentler belts, inherited structure. So the first step re-measures; the
+numbers below are today's and will move.
+
+| Measure | Earth | Now | Target after this plan |
+|---|---:|---:|---:|
+| Inland local relief p50 / p90 (m, 5×5 texels ≈ 140 km) | 465 / 1630 | 137 / 1824 | 300–600 / 1200–2200 |
+| Land slope p50 / p99 (m/km) | 2.7 / 44 | 1.0 / 153 | 2–3.5 / 40–70 |
+| Mean land denudation (mm/yr) *(new measure)* | ~0.05 | 0.0012 | 0.02–0.1 |
+| Relief left 50 Myr after uplift stops *(new test)* | most of it (Appalachians, Urals) | not tested | ≥ 40% |
+| Shelf % (0 to −200 m) | 5.3 | 2.6 | ≥ 4.5 |
+| Lakes, % of land | ~2–4 | 1.4 | 1.5–4 |
+| Eroded mass deposited somewhere *(new measure)* | ~100% | 0% (it vanishes) | ≥ 95% |
+| Hypsometry distance, land (m) | 0 | 228 | ≤ 150 |
+
+Earth's denudation rate is the long-term continental mean (on the order of
+0.05 mm/yr; active orogens 1–10 mm/yr, cratons < 0.01).
+
+## Changes, in order
+
+### E0. Measures and a decay test
+
+- Add to `tools/compare.py`: inland local relief; mean denudation (the
+  terrain records cumulative eroded rock, a new per-texel field dumped as
+  FILE.eroded); eroded versus deposited mass; drainage measures (Hack's law
+  exponent, L ∝ A^h with h ≈ 0.5–0.6; channel concavity θ ≈ 0.45).
+- A decay test: run with tectonics for 50 Myr, freeze the plates (erosion
+  only), and record relief every 10 Myr. Real orogens keep relief for
+  100+ Myr after convergence ends, because isostatic rebound keeps lifting
+  what erosion removes.
+
+**Expected:** no simulation change; a table to tune against.
+
+### E1. Re-tune stream power and diffusion
+
+K, m and κ were tuned under the old `rebound` factor, which kept only 25%
+of every change. Flexure now compensates 85% of broad lowering, but not of
+narrow valleys, so the same K behaves differently. And at 28 km texels,
+stream power sees only regional slopes.
+- Sweep K (and m within 0.4–0.6) against the E0 table, with the decay test
+  as a constraint: high enough to cut valleys to Earth's local relief, and
+  low enough that belts survive the decay test.
+- Make K resolution-aware. Slopes measured over a texel fall as texels grow,
+  so scale K with the texel size relative to a reference (~(dx/dx_ref)^(1−m),
+  calibrated by running 128², 256² and 512² to the same measures). Then the
+  coarse run and the later fine pass use one physical setting.
+
+**Expected:** inland relief p50 ~250–400 m and denudation within the target
+band, without continents flattening within 50 Myr.
+
+**Risk:** stream power alone at 28 km may not reach Earth's relief at any K
+that keeps belts alive. E2–E5 add the missing processes rather than forcing
+K.
+
+### E2. Sediment transport and deposition
+
+Implement the erosion–deposition stream power law of Davy & Lague (2009) in
+the implicit form of Yuan et al. (2019). Each texel carries a sediment flux
+downstream, and deposits a share G of it per unit drainage (a dimensionless
+deposition coefficient, ~1). At the coast, the remaining flux spreads onto
+the shelf by marine diffusion (Yuan et al. 2019, marine domain). Deposition
+adds load, so the flexure step makes basins subside under their sediment.
+New field: sediment thickness, carried with the plates like crust age, and
+eroded first (it has a higher K than bedrock).
+
+**Expected:**
+- the eroded mass is conserved (≥ 95% deposited somewhere);
+- shelves and coastal plains grow (shelf ≥ 4.5%);
+- interior basins fill flat, which makes the low tail of land local relief
+  Earth-like;
+- deltas form at large river mouths;
+- lakes partly fill (lake % falls towards ~2%).
+
+**Risk:** sediment flux needs one more accumulation-style pass per step
+(flux scattered downstream), so expect ~+30% erosion step time.
+
+### E3. Orographic rain
+
+Replace uniform rain with a simple orographic model. Fix a wind direction per
+latitude band (trade winds, westerlies, polar easterlies on the sphere; one
+direction on the torus). Rain rises with upwind ascent and falls in the lee
+(a rain shadow from the moisture lost upwind). A cheap version marches
+moisture along the wind for a fixed number of texels. The linear model of
+Smith & Barstad (2004) is the reference if it needs to be better.
+
+**Expected:** asymmetric ranges (steep, deeply cut windward flanks, drier
+and higher lee sides), and arid interior basins with no outlet.
+Willett (1999) predicts the asymmetry. Combined with per-lake water balance
+(below), dry basins stop being permanent lakes.
+
+### E4. Rock type sets erodibility
+
+Use the rock type the tectonics now provides (T5): cratons and old orogens
+hard, sediment soft, volcanic arcs intermediate, and buried sediment older
+than ~50 Myr hardened to sedimentary rock. K varies by 1–2 orders of
+magnitude between them (Stock & Montgomery 1999).
+
+**Expected:** differential erosion (resistant ridges, soft valleys, cuestas
+where uplift tilts sedimentary basins), and higher local relief at the same
+mean denudation. Cratons stay as low, slowly eroding shields.
+
+### E5. Sub-grid relief and routing
+
+- **Multiple-flow-direction routing** (Freeman 1991; or D∞, Tarboton 1997)
+  for accumulation on gentle slopes, keeping D8 for the channel network. On
+  a 28 km grid D8 draws parallel, axis-aligned rivers across plains.
+- **Sub-grid hillslope relief:** keep a per-texel sub-grid relief value that
+  grows with incision and decays with diffusion. Use it for erosion rates
+  and as the starting detail for the high-resolution pass.
+
+**Expected:** rivers that meander across plains instead of ruling straight
+lines, and a land slope distribution closer to Earth's at the low end.
+
+### E6. Surface water balance and sea level
+
+- **Per-lake water balance:** label depressions, and set each lake's level
+  where inflow equals evaporation over its area, never above the outlet
+  (design-decisions.md, "Surface water steady state").
+- **Conserved ocean volume:** sea level is solved each iteration from a
+  fixed ocean volume, so it rises and falls as sea floor ages and
+  continents thicken. That replaces the fixed 0 m.
+
+**Expected:** terminal salt lakes in dry basins. Sea level moves by tens to
+hundreds of metres over a run, which changes shelf area realistically.
+
+### E7. High-resolution downscaling
+
+Once the coarse run matches the table, add the fine pass from the coupling
+notes (design-decisions.md, "Coupling across timescales"). Record the uplift
+rate, rock type and rain over the last ~20 Myr. Upsample 4× with procedural
+detail, and erode through that period on the fine grid. Valleys, hillslopes
+and ridgelines form there. Validate against Earth at the fine resolution,
+using ETOPO at 1 arc-minute (or SRTM for land) in the same tool.
+
+## Checkpoints
+
+As in the tectonics plan: after each change, run both topologies, update
+[terrain-progress.md](terrain-progress.md), keep the change only if it moves
+its targets without breaking others, and commit separately. The decay test
+(E0) runs after every change from E1 on.
+
+## References
+
+- Davy & Lague 2009, *Fluvial erosion/transport equation of landscape evolution models revisited*, JGR.
+- Yuan et al. 2019, *A new efficient method to solve the stream power law model taking into account sediment deposition*, JGR Earth Surface.
+- Smith & Barstad 2004, *A linear theory of orographic precipitation*, J. Atmos. Sci.
+- Willett 1999, *Orogeny and orography*, JGR.
+- Stock & Montgomery 1999, *Geologic constraints on bedrock river incision using the stream power law*, JGR.
+- Freeman 1991, *Calculating catchment area with divergent flow based on a regular grid*, Computers & Geosciences.
+- Tarboton 1997, *A new method for the determination of flow directions and upslope areas in grid digital elevation models*, WRR.
+- Hack 1957, *Studies of longitudinal stream profiles in Virginia and Maryland*, USGS.
+- Whipple & Tucker 1999, *Dynamics of the stream-power river incision model*, JGR.
