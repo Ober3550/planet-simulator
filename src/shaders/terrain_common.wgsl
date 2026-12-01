@@ -31,7 +31,7 @@ struct TerrainParams {
     k_erosion: f32,      // stream-power K (m^(1−2m)/yr)
     m: f32,              // drainage-area exponent (n = 1)
     kappa: f32,          // hillslope diffusivity (m²/yr)
-    rain: f32,           // runoff per texel, 0..1 (uniform for now)
+    rain: f32,           // runoff per texel of flat coastal land; scales the rain field (E3)
     flow_scale: f32,     // fixed-point units of flow per texel of runoff
     texel_area: f32,     // mean texel area (m²)
     km_per_unit: f32,    // world unit in km
@@ -46,7 +46,15 @@ struct TerrainParams {
     deposition: f32,     // Davy & Lague deposition coefficient G
     shelf_m: f32,        // marine sediment fills up to this depth below sea level
     marine_slope: f32,   // steepest gradient marine sediment builds (continental slope)
-    _pad: f32,
+    rain_base: f32,      // share of moisture rained out per texel of flat land
+    vapour_m: f32,       // rise that rains out 1 − 1/e of the moisture
+    wind_angle: f32,     // torus wind direction (radians from +x)
+    climate_bands: f32,  // 0..1: sphere rain scaled by latitude
+    lift_relax: f32,     // share of the lift level above ground lost per texel
+    eddy: f32,           // share of air arriving from all neighbours, not upwind
+    background_moisture: f32, // moisture floor (air from aloft)
+    _pad2: f32,
+    _pad3: f32,
 }
 
 @group(0) @binding(1) var<uniform> params: TerrainParams;
@@ -93,6 +101,16 @@ fn neighbour_distance(f: Frame, o: vec2i) -> f32 {
 
 fn is_sea(h: f32) -> bool {
     return h <= sea_level_m;
+}
+
+// Rain (terrain_rain.wgsl) is relative; runoff at a texel in flow units is
+// scaled so the land mean is params.rain. `total` holds the land sum of rain
+// in fixed point and the land texel count.
+const rain_total_scale = 256.0;
+
+fn runoff(r: f32, sum: u32, count: u32) -> f32 {
+    let mean = select(1.0, f32(sum) / rain_total_scale / f32(count), count > 0u && sum > 0u);
+    return params.rain * r / mean * params.flow_scale;
 }
 
 // Sediment flux is fixed point: metres of rock over one texel, per step.

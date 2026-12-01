@@ -14,6 +14,9 @@
 @group(0) @binding(5) var<storage, read_write> dst: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read> lake_label: array<u32>;
 @group(0) @binding(7) var<storage, read> lake_state: array<vec4f>;
+// Runoff per texel, in units of params.rain (orographic rain, E3).
+@group(0) @binding(8) var<storage, read> rain: array<f32>;
+@group(0) @binding(9) var<storage, read> rain_total: array<u32>;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -26,7 +29,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if (is_sea(height[i])) {
         return;
     }
-    atomicAdd(&dst[i], u32(params.rain * params.flow_scale));
+    atomicAdd(&dst[i], u32(runoff(rain[i], rain_total[0], rain_total[1])));
     let packed = receiver[i];
     let r = packed & receiver_mask;
     if (r == no_receiver) {

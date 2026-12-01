@@ -253,6 +253,50 @@ and higher lee sides), and arid interior basins with no outlet.
 Willett (1999) predicts the asymmetry. Combined with per-lake water balance
 (below), dry basins stop being permanent lakes.
 
+**Done (moisture marched along the wind; terrain_rain.wgsl).**
+- Wind (`wind_init`, once per reset):
+  - sphere: trade winds below 30°, westerlies to 60°, polar easterlies
+    beyond, with a 0.4 meridional part; the torus has one direction
+    (`wind_deg`);
+  - stored per texel: the two neighbours nearest upwind, picked in world
+    space so tile skew does not matter, and their weights;
+  - calm air where the bands meet takes its air from all neighbours.
+- Moisture (`moisture`, 8 Jacobi passes a step, state kept between steps):
+  - sea air has moisture 1; each land texel rains out a share
+    `rain_base` (texel / `rain_length_km` = 1500 km), less in descending
+    air, plus what lifting above the air's lift level condenses
+    (`vapour_m` = 5000 m scale);
+  - the lift level relaxes to the ground over `lift_relax_km` (500 km), so
+    a range dries the air behind it until the ground rises again;
+  - 30% of the air comes from all neighbours (`eddy`), and moisture never
+    falls below 0.15 (`background_moisture`: air from aloft).
+  - The sphere also scales rain by latitude: wet tropics and mid-latitude
+    storm tracks, dry subtropics and poles (`climate_bands`).
+- Runoff is normalised so its land mean is `rain`: the climate moves water
+  around but does not change the total, so K needs no re-tuning.
+- Results at 100 Myr (sphere seeds 1–2, torus):
+
+  | | sphere s1 | sphere s2 | torus | Earth |
+  |---|---|---|---|---|
+  | arid land % (< 0.2 × mean) | 22.6 | 26.4 | 0.2 | ~20 |
+  | dry land % (< 0.5 × mean) | 52 | 60 | 52 | ~41 |
+  | largest drainage M km² (uniform rain) | 3.0 (3.7) | 6.1 (5.1) | 4.5 (4.8) | 6.6 |
+  | lake area % of land (uniform rain) | 3.7 (4.1) | 4.2 (4.6) | 5.9 (6.6) | 1.8 |
+  | inland relief p50 m (uniform rain) | 308 (365) | 311 (366) | 577 (618) | 333 |
+
+  - Wet land (> 1.5 × mean, 17% of land) has lost 3465 m on average and
+    dry land (< 0.5 × mean) 1541 m; above 1 km the wet flanks have lost
+    7189 m and the dry ones 2476 m.
+  - The torus has no latitude bands, so almost none of it is arid.
+  - Time per iteration 34–35 → 37.8 ms (sphere), 11.5 → 12.4 ms (torus).
+- What did not work:
+  - Unnormalised rain: the land mean fell to 0.3–0.4, which cut discharge
+    and with it erosion and basin size (largest 0.9–2.4 M km²).
+  - A pure upwind march: half of land got no rain at all. The upwind
+    neighbours were picked in tile coordinates, which on the skewed cube
+    tiles pointed along the wind band rather than across it, and the
+    calm air at band edges carried nothing in.
+
 ### E4. Rock type sets erodibility
 
 Use the rock type the tectonics now provides (T5): cratons and old orogens

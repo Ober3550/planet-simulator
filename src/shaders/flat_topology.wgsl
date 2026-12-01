@@ -22,6 +22,7 @@ struct TileCoord {
 
 const sphere_scale = 3.5449077; // sqrt(4π): torus lengths × this ≈ sphere lengths
 const topo_arrow_cells = 10.0;
+const topo_is_sphere = false;
 
 fn grid_n() -> i32 { return i32(topo.grid.x); }
 fn grid_halo() -> i32 { return i32(topo.grid.y); }

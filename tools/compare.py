@@ -100,6 +100,9 @@ def load_dump(path):
     # Lake surfaces at their water balance (E6); older dumps: the filled surface.
     if os.path.exists(path + ".lake"):
         meta["lake_surface"] = field(".lake", np.float32)
+    # Runoff per texel in units of flat coastal rain (E3).
+    if os.path.exists(path + ".rain"):
+        meta["rain"] = field(".rain", np.float32)
     # Rock eroded and deposited since the terrain reset (m, fixed in space; E2).
     if os.path.exists(path + ".eroded"):
         meta["eroded"] = field(".eroded", np.float32)
@@ -474,7 +477,21 @@ def main():
             measures["sediment budget"] = mass
             print("  sediment budget since reset: " + ", ".join(f"{k} {v:.1f}" for k, v in mass.items()))
             print("  (Earth: mean continental denudation ~50 mm/kyr)")
-        for key in ("lake_surface", "eroded", "deposited"):
+        if "rain" in meta:
+            r = meta["rain"][land]
+            mean = float(r.mean())
+            rain = {
+                "land mean": mean,
+                "p10 / mean": float(np.percentile(r, 10) / mean),
+                "p50 / mean": float(np.percentile(r, 50) / mean),
+                "p90 / mean": float(np.percentile(r, 90) / mean),
+                "arid % (< 0.2 × mean)": float(100 * (r < 0.2 * mean).mean()),
+                "dry % (< 0.5 × mean)": float(100 * (r < 0.5 * mean).mean()),
+            }
+            measures["rain"] = rain
+            print("  rain on land: " + ", ".join(f"{k} {v:.2f}" for k, v in rain.items()))
+            print("  (Earth: arid and hyper-arid ~20% of land, drylands ~41%: aridity index < 0.2 and < 0.65, UNEP)")
+        for key in ("lake_surface", "eroded", "deposited", "rain"):
             meta.pop(key, None)  # not JSON
         measures["lakes"] = ol
         measures["earth filled lakes"] = el

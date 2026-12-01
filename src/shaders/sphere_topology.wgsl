@@ -6,6 +6,7 @@
 // motion is rotation about an Euler pole: `motion` = (ω axis · rate, rate).
 
 const topo_arrow_cells = 12.0; // velocity arrows per tile side
+const topo_is_sphere = true;
 
 fn topo_tile_count() -> u32 { return 10u; }
 

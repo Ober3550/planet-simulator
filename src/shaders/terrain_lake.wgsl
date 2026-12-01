@@ -44,6 +44,9 @@
 // (inflow_pass reads `state` of the previous step: labels are the lowest
 // texel of each lake, so they are stable while the lake is.)
 @group(0) @binding(10) var<storage, read_write> surface: array<f32>;
+// Runoff per texel, in units of params.rain (orographic rain, E3).
+@group(0) @binding(11) var<storage, read> rain: array<f32>;
+@group(0) @binding(12) var<storage, read> rain_total: array<u32>;
 
 const no_label = 0xffffffffu;
 
@@ -115,7 +118,7 @@ fn inflow_pass(@builtin(global_invocation_id) id: vec3u) {
     let i = texel(id);
     let l = label[i];
     if (l != no_label) {
-        atomicAdd(&stats[5u * l + 2u], u32(params.rain * params.flow_scale));
+        atomicAdd(&stats[5u * l + 2u], u32(runoff(rain[i], rain_total[0], rain_total[1])));
     }
     if (is_sea(height[i])) {
         return;
