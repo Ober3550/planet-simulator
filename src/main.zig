@@ -75,7 +75,7 @@ const usage =
     \\  --plates N               number of tectonic plates, 2-64 (default 14)
     \\  --iterations N           iterations to run, then stop (default 400)
     \\  --myr-per-iteration X    simulated Myr per iteration (default 0.5)
-    \\  --set NAME=VALUE         set any numeric plate setting (e.g. slab_pull=0, speed_scale=0.5)
+    \\  --set NAME=VALUE         set any numeric plate or terrain setting (e.g. slab_pull=0, k_erosion=1e-7)
     \\  --paused                 start paused
     \\  --torus                  flat torus world instead of the sphere
     \\  --chunks N               torus chunks per side (default 4)
@@ -103,6 +103,7 @@ const Options = struct {
     grey: ?plates_mod.GreyMode = null,
     rotation_test: bool = false,
     plates: plates_mod.Config = .{},
+    terrain: terrain_mod.Config = .{},
     iterations: u32 = 400,
     /// Save the globe and net views as BMPs here every `capture_every` units of
     /// simulated time (Myr for plates, seconds for the rotation test).
@@ -169,7 +170,7 @@ fn parseArgs(args: []const [:0]const u8) !Options {
             o.capture_every = try std.fmt.parseFloat(f64, args[i]);
         } else if (std.mem.eql(u8, a, "--set") and has_value) {
             i += 1;
-            try setPlateConfig(&o.plates, args[i]);
+            try setConfig(&o, args[i]);
         } else {
             log.err("unknown argument: {s}\n" ++ usage, .{a});
             return error.InvalidArguments;
@@ -182,11 +183,19 @@ fn parseArgs(args: []const [:0]const u8) !Options {
     return o;
 }
 
-/// `--set NAME=VALUE`: any numeric field of the plate config, by name.
-fn setPlateConfig(cfg: *plates_mod.Config, arg: []const u8) !void {
+/// `--set NAME=VALUE`: any numeric field of the plate or terrain config, by
+/// name (plate settings first).
+fn setConfig(o: *Options, arg: []const u8) !void {
     const eq = std.mem.indexOfScalar(u8, arg, '=') orelse return error.InvalidArguments;
     const name, const value = .{ arg[0..eq], arg[eq + 1 ..] };
-    const info = @typeInfo(plates_mod.Config).@"struct";
+    if (try setField(plates_mod.Config, &o.plates, name, value)) return;
+    if (try setField(terrain_mod.Config, &o.terrain, name, value)) return;
+    log.err("--set: no plate or terrain setting named {s}", .{name});
+    return error.InvalidArguments;
+}
+
+fn setField(comptime Config: type, cfg: *Config, name: []const u8, value: []const u8) !bool {
+    const info = @typeInfo(Config).@"struct";
     inline for (info.field_names, info.field_types) |field, T| {
         if (std.mem.eql(u8, field, name)) {
             switch (@typeInfo(T)) {
@@ -194,11 +203,10 @@ fn setPlateConfig(cfg: *plates_mod.Config, arg: []const u8) !void {
                 .int => @field(cfg, field) = try std.fmt.parseInt(T, value, 10),
                 else => return error.InvalidArguments,
             }
-            return;
+            return true;
         }
     }
-    log.err("--set: no plate setting named {s}", .{name});
-    return error.InvalidArguments;
+    return false;
 }
 
 fn optionsGrid(o: Options) Grid {
@@ -463,6 +471,7 @@ fn bench(gpu: *Gpu, gpa: std.mem.Allocator, io: std.Io, g: Grid, options: Option
         // The same run, coupled to erosion.
         var tr = Terrain.init(gpu, &p);
         defer tr.deinit();
+        tr.config = options.terrain;
         const steps = tr.config.steps_per_iteration;
         p.regenerate(gpu, options.plates);
         tr.reset(gpu, &p);

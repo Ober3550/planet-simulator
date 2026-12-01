@@ -84,6 +84,50 @@ eroded first (it has a higher K than bedrock).
 **Risk:** sediment flux needs one more accumulation-style pass per step
 (flux scattered downstream), so expect ~+30% erosion step time.
 
+### E2a. Pelagic sediment (done ahead of the rest of E2)
+
+The sediment field E2 needs is started early, fed only by pelagic settling
+(plankton shells and wind-blown dust, a few m/Myr on all sea floor), because
+the ocean is ~88% of the remaining hypsometry distance: our old sea floor
+sits flat at the GDH1 asymptote (−5.6 km), and GDH1 is the depth of
+sediment-free basement, while Earth's old sea floor carries 0.3–0.6 km of
+sediment. See plan-tectonics.md / terrain-progress.md for the measurement.
+River sediment (E2) and coastal sediment (E2b) feed the same field later.
+
+### E2b. Coastal and wave erosion
+
+Waves and storms erode coasts and the shallow sea bed and move the material
+offshore and along the coast: cliff retreat and shore platforms (Sunamura
+1992; Trenhaile 2000), headlands and bays (Limber & Murray 2011), longshore
+drift building spits, barriers and capes (Ashton, Murray & Arnoult 2001), and,
+with glacial sea-level swings of ~120 m, the planation of a band that makes
+Earth's flat shelves breaking at ~−130 m.
+
+At 28 km texels, what can be resolved is the large-scale part:
+1. **Wave power per coastal texel**, from exposure (open-water fetch) times
+   storminess by latitude (most in the 40–60° westerly storm belts; the wind
+   bands of E3).
+2. **Coastal erosion**: land and sea bed near sea level erode at a rate
+   proportional to wave power ÷ rock strength, decaying with depth to storm
+   wave base (~100–200 m) and with the width of shallow water in front
+   (platforms that widen absorb wave energy, so retreat limits itself). A
+   coastal land texel is cut back towards a platform just below sea level:
+   cliff retreat, averaged over the texel.
+3. **Offshore deposition**: the eroded material and river sediment (E2)
+   move offshore by depth-dependent marine diffusion (fast in the surf zone,
+   slow in deep water; Yuan et al. 2019, marine domain), building the shelf
+   edge and slope outwards.
+4. **Sea-level oscillation** (with E6): sea level swinging over ±120 m makes
+   1–3 act across the whole band rather than on one line.
+
+**Expected:** shelf area towards Earth's 5.3% with a flat top and a break
+near −130 m; fewer coasts dropping straight into deep water; exposed coasts
+cut back and sheltered ones built out, smoothing coastlines at large scale.
+
+Not resolvable at 28 km and left to E7 (the high-resolution pass): cliffs,
+headlands and bays from differential erodibility (E4), beaches, and capes
+and spits from longshore drift (a one-line coastline model).
+
 ### E3. Orographic rain
 
 Replace uniform rain with a simple orographic model. Fix a wind direction per
@@ -139,7 +183,9 @@ Once the coarse run matches the table, add the fine pass from the coupling
 notes (design-decisions.md, "Coupling across timescales"). Record the uplift
 rate, rock type and rain over the last ~20 Myr. Upsample 4× with procedural
 detail, and erode through that period on the fine grid. Valleys, hillslopes
-and ridgelines form there. Validate against Earth at the fine resolution,
+and ridgelines form there. Coastal features too fine for the coarse grid form here: cliffs,
+headlands and bays (E2b with E4's rock types), beaches, spits and capes
+from longshore drift. Validate against Earth at the fine resolution,
 using ETOPO at 1 arc-minute (or SRTM for land) in the same tool.
 
 ## Checkpoints
@@ -158,5 +204,9 @@ its targets without breaking others, and commit separately. The decay test
 - Stock & Montgomery 1999, *Geologic constraints on bedrock river incision using the stream power law*, JGR.
 - Freeman 1991, *Calculating catchment area with divergent flow based on a regular grid*, Computers & Geosciences.
 - Tarboton 1997, *A new method for the determination of flow directions and upslope areas in grid digital elevation models*, WRR.
+- Sunamura 1992, *Geomorphology of Rocky Coasts*, Wiley.
+- Trenhaile 2000, *Modeling the development of wave-cut shore platforms*, Marine Geology.
+- Limber & Murray 2011, *Beach and sea-cliff dynamics as a driver of long-term rocky coastline evolution and stability*, Geology.
+- Ashton, Murray & Arnoult 2001, *Formation of coastline features by large-scale instabilities induced by high-angle waves*, Nature.
 - Hack 1957, *Studies of longitudinal stream profiles in Virginia and Maryland*, USGS.
 - Whipple & Tucker 1999, *Dynamics of the stream-power river incision model*, JGR.
