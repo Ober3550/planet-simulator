@@ -7,10 +7,11 @@
 //     It stays unowned (`no_plate`, an open rift) until the next keyframe, when
 //     plates_fill.wgsl splits it between the plates either side.
 //   - several claimants: the plates converge. Continental crust is too
-//     buoyant to subduct, so it always overrides oceanic crust; between crust
-//     of the same kind the plate with the higher buoyancy rank overrides. The
-//     rank is per plate, so an ocean–ocean boundary subducts the same way along
-//     its whole length.
+//     buoyant to subduct, so it always overrides oceanic crust. Between two
+//     oceans the older, colder, denser sea floor subducts: the younger
+//     overrides. The plate's buoyancy rank (in [0, 1)) is worth `age_tie_myr`
+//     of age, so ages closer than that keep one polarity along a boundary
+//     instead of flipping texel by texel. Between continents the rank decides.
 //   - converging crust thickens the overriding plate: a share (`collision`,
 //     default 1: continental crust is conserved) of a continent's crust that
 //     meets it, or (`arc`) of a subducting ocean's as arc volcanism. The overlap only persists at the keyframe, so each
@@ -47,6 +48,9 @@ fn key_offset(tc: TileCoord) -> f32 {
     return mix(mix(w00, w10, t.x), mix(w01, w11, t.x), t.y);
 }
 
+// Sea-floor age difference worth the whole buoyancy rank range (Myr).
+const age_tie_myr = 10.0;
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3u) {
     let n = topo.grid.x;
@@ -79,7 +83,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         continental = max(continental, crust.x);
         let share = crust.z * select(params.arc, params.collision, crust.x > 0.5);
         gain += share;
-        let score = plates[k].colour.a + crust.x; // rank in [0, 1), +1 continental
+        // Continental: 2 + rank. Oceanic: rank − age / age_tie_myr (≤ 1).
+        let score = select(plates[k].colour.a - crust.y / age_tie_myr, 2.0 + plates[k].colour.a, crust.x > 0.5);
         if (score > best_score) {
             best_score = score;
             winner = k;

@@ -1,6 +1,6 @@
 # Plan: tectonics changes (before erosion)
 
-Status: T0 and T1 done (results under each); T2 next. All processes in
+Status: T0–T2 done (results under each); T3 next. All processes in
 this plan and the erosion plan are implemented before any parameter tuning
 (see "Tuning, last"). Follows [terrain-progress.md](terrain-progress.md),
 which records the current numbers and why they fall short.
@@ -130,6 +130,26 @@ is shallower under GDH1).
 which makes jagged arcs. Keep a hysteresis margin (e.g. 10 Myr) before
 the age decides.
 
+**Done.** Between oceans the score is rank − age / 10 Myr, so the younger
+side overrides once ages differ by more than ~10 Myr; continental crust still
+always wins. The effect is small:
+
+| Run | Sea-floor age p50 (Myr) | Ocean mean (m) | Hypsometry distance (m) |
+|---|---|---|---|
+| Seed 1 | 137 → 135 | −4727 → −4709 | 992 → 973 |
+| Seed 2 | 127 → 123 | −4681 → −4675 | 856 → 843 |
+| Seed 3 | 124 → 86 | −4711 → −4685 | 816 → 789 |
+| Torus | 81 → 62 | −4631 → −4563 | 957 → 907 |
+
+Why: most old sea floor is starting ocean that never reaches a trench
+(50–62% of the ocean at 100 Myr). Only 26–33% of the surface is sea floor
+made during the run; Earth makes ~3 km²/yr, which would be ~60% in 100 Myr.
+Spreading is half Earth's because continents are placed independently of
+plates: nearly every plate is mixed, T1 slows them all, and only 2 of 14
+plates (both small) are fast and oceanic. Earth has the Pacific (~20% of the
+surface, almost all ocean) and several more fast oceanic plates. Addressed
+by T5a.
+
 ### T3. Orogenic spreading instead of a thickness cap
 
 Replace the hard 70 km cap with lateral spreading. Thickness above a
@@ -182,6 +202,20 @@ smaller, second term.
 plate, so the keyframe/rotation scheme must handle a plate whose rotation
 changes at a keyframe (it already re-anchors at keyframes, so motion changes
 are allowed only there).
+
+### T5a. Continents placed by plate
+
+Generate continents per plate rather than from global noise: choose plates
+to be oceanic (no continent, or only small microcontinents) and place each
+continent within a continental plate, offset from its centre, so its
+margins are passive on one side and active on the other, as on Earth.
+Target Earth's mix: about half the surface on mostly oceanic plates,
+including at least one Pacific-sized one.
+
+**Expected:** with T1, a few large fast oceanic plates, so spreading
+approaches Earth's ~3 km²/yr, the starting ocean is recycled within the run
+(sea-floor age median towards ~60 Myr, ocean mean shallower), and continents
+collide less often (continental area kept rises further).
 
 ### T5. Inherited continental structure
 
