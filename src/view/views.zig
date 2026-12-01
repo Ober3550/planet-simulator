@@ -61,7 +61,7 @@ pub const RenderTarget = struct {
         c.wgpuTextureRelease(self.texture);
     }
 
-    fn aspect(self: RenderTarget) f32 {
+    pub fn aspect(self: RenderTarget) f32 {
         return @as(f32, @floatFromInt(self.width)) / @as(f32, @floatFromInt(self.height));
     }
 

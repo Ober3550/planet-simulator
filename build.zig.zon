@@ -33,12 +33,12 @@
     // internet connectivity.
     .dependencies = .{
         .cimgui = .{
-            .url = "https://github.com/cimgui/cimgui/archive/2a6a93fccd10f275ee9206167dc9698f6f00fac1.tar.gz",
-            .hash = "N-V-__8AAA14OwAnjBemy4fwO1a3Zbixy5gSLW2fyME4iPJn",
+            .url = "https://github.com/cimgui/cimgui/archive/8c41f4d2e79a3efa34304d9ca86f8be8d8658a49.tar.gz",
+            .hash = "N-V-__8AAB67PgC8I_-fT3sBEYxbA94M3HnMC5pg4tvlbQ6T",
         },
         .imgui = .{
-            .url = "https://github.com/ocornut/imgui/archive/6d32174508fb8c518e7a832cc1d571fadd5cba76.tar.gz",
-            .hash = "N-V-__8AAGNjfgBD2GOqdPUGkR89I-Ygw93OyAENnPPahX_t",
+            .url = "https://github.com/ocornut/imgui/archive/d88f238d1d363ef387382b2e29ad12cf96f826ac.tar.gz",
+            .hash = "N-V-__8AALgwiQC9AtCJxxKCH9MslsO7hAAWuKWNbOoFuJZO",
         },
         .glfw = .{
             .url = "https://github.com/glfw/glfw/releases/download/3.5.1/glfw-3.5.1.zip",

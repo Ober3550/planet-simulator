@@ -19,7 +19,12 @@ const Ui = struct {
     stripe_count: c_int = 6,
     camera: Camera = .{},
     orbiting: bool = false,
+    reset_layout: bool = false,
 };
+
+const controls_title = "Simulation";
+const globe_title = "Globe";
+const net_title = "Net (20 faces unfolded)";
 
 const Options = struct {
     tile_size: u32 = 512,
@@ -113,6 +118,8 @@ pub fn main(init: std.process.Init) !void {
 
         // ── UI ──────────────────────────────────────────────────────────────
         c.ui_backend_new_frame();
+        c.ui_backend_dockspace(controls_title, globe_title, net_title, views.net.aspect(), ui.reset_layout);
+        ui.reset_layout = false;
         drawControls(&gpu, &sim, &ui, frame_ms);
         drawGlobe(&views, &ui);
         drawNet(&views);
@@ -178,10 +185,8 @@ fn saveCaptures(gpu: *Gpu, gpa: std.mem.Allocator, views: *Views, dir: []const u
 }
 
 fn drawControls(gpu: *Gpu, sim: *RotationTest, ui: *Ui, frame_ms: f64) void {
-    c.igSetNextWindowPos(.{ .x = 16, .y = 16 }, c.ImGuiCond_FirstUseEver, .{ .x = 0, .y = 0 });
-    c.igSetNextWindowSize(.{ .x = 330, .y = 0 }, c.ImGuiCond_FirstUseEver);
     defer c.igEnd();
-    if (!c.igBegin("Simulation", null, 0)) return;
+    if (!c.igBegin(controls_title, null, 0)) return;
 
     c.igText("GPU: %s", &gpu.adapter_name);
     c.igText("Frame: %.2f ms", frame_ms);
@@ -213,16 +218,17 @@ fn drawControls(gpu: *Gpu, sim: *RotationTest, ui: *Ui, frame_ms: f64) void {
     _ = c.igRadioButton_IntPtr("Flat faces", &ui.shape, @intFromEnum(Shape.flat_faces));
     _ = c.igCheckbox("Show tile edges", &ui.show_edges);
     c.igTextDisabled("Drag the globe to orbit, scroll to zoom.");
+    c.igSeparator();
+    if (c.igButton("Reset layout", .{ .x = 0, .y = 0 })) ui.reset_layout = true;
 }
 
 fn drawGlobe(views: *Views, ui: *Ui) void {
-    c.igSetNextWindowPos(.{ .x = 362, .y = 16 }, c.ImGuiCond_FirstUseEver, .{ .x = 0, .y = 0 });
-    c.igSetNextWindowSize(.{ .x = 560, .y = 590 }, c.ImGuiCond_FirstUseEver);
     defer c.igEnd();
-    if (!c.igBegin("Globe", null, c.ImGuiWindowFlags_NoScrollbar | c.ImGuiWindowFlags_NoScrollWithMouse)) return;
+    if (!c.igBegin(globe_title, null, c.ImGuiWindowFlags_NoScrollbar | c.ImGuiWindowFlags_NoScrollWithMouse)) return;
 
     const avail = c.igGetContentRegionAvail();
     const side = @max(64, @min(avail.x, avail.y));
+    centerItem(avail, .{ .x = side, .y = side });
     c.igImage(textureRef(views.globe.view), .{ .x = side, .y = side }, .{ .x = 0, .y = 0 }, .{ .x = 1, .y = 1 });
 
     const mouse = c.ui_backend_mouse();
@@ -236,15 +242,20 @@ fn drawGlobe(views: *Views, ui: *Ui) void {
 }
 
 fn drawNet(views: *Views) void {
-    c.igSetNextWindowPos(.{ .x = 362, .y = 620 }, c.ImGuiCond_FirstUseEver, .{ .x = 0, .y = 0 });
-    c.igSetNextWindowSize(.{ .x = 900, .y = 440 }, c.ImGuiCond_FirstUseEver);
     defer c.igEnd();
-    if (!c.igBegin("Net (20 faces unfolded)", null, c.ImGuiWindowFlags_NoScrollbar)) return;
+    if (!c.igBegin(net_title, null, c.ImGuiWindowFlags_NoScrollbar)) return;
 
     const avail = c.igGetContentRegionAvail();
     const aspect = @as(f32, @floatFromInt(views.net.width)) / @as(f32, @floatFromInt(views.net.height));
     const w = @max(64, @min(avail.x, avail.y * aspect));
+    centerItem(avail, .{ .x = w, .y = w / aspect });
     c.igImage(textureRef(views.net.view), .{ .x = w, .y = w / aspect }, .{ .x = 0, .y = 0 }, .{ .x = 1, .y = 1 });
+}
+
+/// Moves the cursor so an item of `size` sits centred in the `avail` region.
+fn centerItem(avail: c.ImVec2_c, size: c.ImVec2_c) void {
+    const cur = c.igGetCursorPos();
+    c.igSetCursorPos(.{ .x = cur.x + @max(0, (avail.x - size.x) / 2), .y = cur.y + @max(0, (avail.y - size.y) / 2) });
 }
 
 /// The ImGui WebGPU backend treats ImTextureID as a WGPUTextureView, so view

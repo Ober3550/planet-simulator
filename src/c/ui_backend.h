@@ -22,6 +22,11 @@ bool ui_backend_init(GLFWwindow* window, WGPUDevice device, WGPUTextureFormat ta
 // Starts a new ImGui frame (backends + ImGui::NewFrame).
 void ui_backend_new_frame(void);
 
+// Covers the main window with a dockspace. On first use (no saved layout in
+// imgui.ini) or when `reset` is set, docks `controls` on the left, `globe` as
+// a square on the right, and `net` along the bottom, sized for `net_aspect`.
+void ui_backend_dockspace(const char* controls, const char* globe, const char* net, float net_aspect, bool reset);
+
 // Finalises the ImGui frame and records its draw commands into `pass`.
 void ui_backend_render(WGPURenderPassEncoder pass);
 
